@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+exec dart run --packages="$ROOT/.dart_tool/package_config.json" "$ROOT/bin/fprevue.dart" "$@"

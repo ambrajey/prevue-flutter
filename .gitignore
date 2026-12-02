@@ -1,0 +1,17 @@
+# Dart / Flutter tool directories and build outputs
+.dart_tool/
+.packages
+build/
+pubspec.lock
+fixtures/**/.dart_tool/
+fixtures/**/pubspec.lock
+
+# Prevue runtime artifacts
+.fprevue/
+*.dill
+*.incremental.dill
+
+# macOS / Editor
+.DS_Store
+.idea/
+.vscode/

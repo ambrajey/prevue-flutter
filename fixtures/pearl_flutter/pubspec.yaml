@@ -1,0 +1,11 @@
+name: pearl_flutter
+description: Sample Flutter app fixture for prevue-flutter headless rendering tests.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
