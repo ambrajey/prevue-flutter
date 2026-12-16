@@ -124,6 +124,8 @@ void main() {
     final result = await waitFor(['assets/hello.txt']);
 
     expect(result['ok'], isTrue, reason: '$result');
+    // The engine restarts for an asset and must keep the current code.
+    expect(textsOf(cardsOf(result).single), ['before', 'label']);
     expect(project.state.boardGen, greaterThan(generation));
   });
 

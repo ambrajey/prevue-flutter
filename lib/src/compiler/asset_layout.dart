@@ -18,6 +18,9 @@ class AssetLayout {
 
   static final _densityDir = RegExp(r'^(\d+(?:\.\d+)?)x$');
 
+  /// The `N.Nx` directories next to the assets, listed once per [refresh].
+  final _densityDirs = <String, List<(String, String)>>{};
+
   String? _signature;
   String? _packageConfigStamp;
   Map<String, String> _packageRoots = const {};
@@ -27,6 +30,7 @@ class AssetLayout {
   /// engine caches assets, so it must restart after a change.
   bool refresh() {
     _readPackages();
+    _densityDirs.clear();
     final links = <String, String>{};
     final variants = <String, List<Object?>>{};
     final fonts = <Object?>[];
@@ -106,12 +110,18 @@ class AssetLayout {
   }
 
   List<(String, String)> _densityVariants(String file) => [
-    for (final dir in Directory(p.dirname(file)).listSync())
-      if (_densityDir.firstMatch(p.basename(dir.path)) case final match?)
-        if (File(p.join(dir.path, p.basename(file))) case final variant
-            when variant.existsSync())
-          (match.group(1)!, variant.path),
+    for (final (density, dir) in _densityDirsOf(p.dirname(file)))
+      if (File(p.join(dir, p.basename(file))) case final variant
+          when variant.existsSync())
+        (density, variant.path),
   ];
+
+  List<(String, String)> _densityDirsOf(String parent) =>
+      _densityDirs[parent] ??= [
+        for (final entity in Directory(parent).listSync())
+          if (_densityDir.firstMatch(p.basename(entity.path)) case final match?)
+            (match.group(1)!, entity.path),
+      ];
 
   void _collectFonts(
     _Pubspec pubspec,

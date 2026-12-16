@@ -71,6 +71,7 @@ Interact using code lines or text instead of guessing coordinates:
 - Scroll until text or line appears: `fprevue scroll --until "Drink Item 22"`
 - Type into focused `TextField`: `fprevue type "Less ice"`
 - A gesture returns the same fields as a render. `ok: false` means that a handler threw or that the screen shows an error.
+- If `ok` is `false` without a `failure`, the gesture found no target. Read `error`, then `fprevue board` for the current tree.
 - `remounted: true` means that the preview started again from its initial state before this gesture.
 - Exit focus mode when finished: `fprevue focus <index> --off`
 
