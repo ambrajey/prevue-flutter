@@ -10,7 +10,6 @@ import 'package:vm_service/vm_service_io.dart';
 import '../compiler/bootstrap_generator.dart';
 import '../compiler/flutter_toolchain.dart';
 import '../compiler/resident_compiler.dart';
-import '../devices/device_specs.dart';
 import '../discovery/preview_locator.dart';
 import '../discovery/project_scanner.dart';
 import '../server/daemon_state.dart';
@@ -241,18 +240,8 @@ class FlutterRenderBackend implements PreviewRenderBackend {
   final Set<String> _dirtyFiles = {};
 
   @override
-  Future<RenderCardOutcome> renderPreview({
-    required PreviewDefinition preview,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
-    InsetEdges? padding,
-    bool showSystemUi = false,
-    String lookBar = 'aosp',
-  }) async {
-    final ensured = await _ensureRegistered(preview.filePath);
+  Future<RenderCardOutcome> renderPreview(RenderTarget target) async {
+    final ensured = await _ensureRegistered(target.preview.filePath);
     if (!ensured.ok) {
       return RenderCardOutcome(
         ok: false,
@@ -261,17 +250,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
       );
     }
 
-    final (status, res) = await _callHarness('/render', {
-      'previewId': preview.id,
-      'imagePath': imagePath,
-      'treePath': treePath,
-      'widthDp': widthDp,
-      'heightDp': heightDp,
-      'pixelRatio': pixelRatio,
-      if (padding != null) 'padding': padding.toJson(),
-      'showSystemUi': showSystemUi,
-      'lookBar': lookBar,
-    });
+    final (status, res) = await _callHarness('/render', target.toJson());
 
     if (status != 200 || res['ok'] != true) {
       return RenderCardOutcome(
@@ -313,71 +292,51 @@ class FlutterRenderBackend implements PreviewRenderBackend {
   }
 
   @override
-  Future<InteractionOutcome> touch({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> touch(
+    RenderTarget target, {
     String? at,
     int? x,
     int? y,
-  }) async {
-    final (status, res) = await _callHarness('/touch', {
-      'previewId': previewId,
-      'imagePath': imagePath,
-      'treePath': treePath,
-      if (at != null) 'at': at,
-      if (x != null) 'x': x,
-      if (y != null) 'y': y,
-    });
-    return _interactionFromResponse(status, res);
-  }
+  }) => _interact('/touch', target, {
+    if (at != null) 'at': at,
+    if (x != null) 'x': x,
+    if (y != null) 'y': y,
+  });
 
   @override
-  Future<InteractionOutcome> scroll({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> scroll(
+    RenderTarget target, {
     double? screens,
     bool horizontal = false,
     String? at,
     String? until,
-  }) async {
-    final (status, res) = await _callHarness('/scroll', {
-      'previewId': previewId,
-      'imagePath': imagePath,
-      'treePath': treePath,
-      if (screens != null) 'screens': screens,
-      'horizontal': horizontal,
-      if (at != null) 'at': at,
-      if (until != null) 'until': until,
-    });
-    return _interactionFromResponse(status, res);
-  }
+  }) => _interact('/scroll', target, {
+    if (screens != null) 'screens': screens,
+    'horizontal': horizontal,
+    if (at != null) 'at': at,
+    if (until != null) 'until': until,
+  });
 
   @override
-  Future<InteractionOutcome> type({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
-    required String text,
-  }) async {
-    final (status, res) = await _callHarness('/type', {
-      'previewId': previewId,
-      'imagePath': imagePath,
-      'treePath': treePath,
-      'text': text,
+  Future<InteractionOutcome> type(RenderTarget target, {required String text}) =>
+      _interact('/type', target, {'text': text});
+
+  Future<InteractionOutcome> _interact(
+    String path,
+    RenderTarget target,
+    Map<String, Object?> gesture,
+  ) async {
+    final ensured = await _ensureRegistered(target.preview.filePath);
+    if (!ensured.ok) {
+      return InteractionOutcome(
+        ok: false,
+        failure: 'COMPILE',
+        message: ensured.message,
+      );
+    }
+    final (status, res) = await _callHarness(path, {
+      ...target.toJson(),
+      ...gesture,
     });
     return _interactionFromResponse(status, res);
   }
@@ -445,6 +404,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
       widthPx: (res['width'] as num).toInt(),
       heightPx: (res['height'] as num).toInt(),
       renderMs: (res['renderMs'] as num?)?.toInt() ?? 0,
+      remounted: res['remounted'] == true,
       aim: res['at'] as Map<String, Object?>?,
       extra: extra,
     );

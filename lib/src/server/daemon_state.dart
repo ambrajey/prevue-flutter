@@ -7,6 +7,45 @@ import '../devices/device_specs.dart';
 import '../discovery/preview_locator.dart';
 import '../discovery/project_scanner.dart';
 
+/// One card as the engine draws it: the preview, its geometry and the files that
+/// receive the picture and the widget tree.
+class RenderTarget {
+  const RenderTarget({
+    required this.preview,
+    required this.imagePath,
+    required this.treePath,
+    required this.widthDp,
+    required this.heightDp,
+    required this.pixelRatio,
+    this.padding,
+    this.showSystemUi = false,
+    this.lookBar = 'aosp',
+  });
+
+  final PreviewDefinition preview;
+  final String imagePath;
+  final String treePath;
+  final double widthDp;
+  final double heightDp;
+  final double pixelRatio;
+  final InsetEdges? padding;
+  final bool showSystemUi;
+  final String lookBar;
+
+  Map<String, Object?> toJson() => {
+        'preview': preview.key,
+        'previewId': preview.id,
+        'imagePath': imagePath,
+        'treePath': treePath,
+        'widthDp': widthDp,
+        'heightDp': heightDp,
+        'pixelRatio': pixelRatio,
+        if (padding != null) 'padding': padding!.toJson(),
+        'showSystemUi': showSystemUi,
+        'lookBar': lookBar,
+      };
+}
+
 /// Outcome of rendering one preview card.
 class RenderCardOutcome {
   const RenderCardOutcome({
@@ -42,27 +81,26 @@ class ReloadOutcome {
 }
 
 /// Outcome of an interactive gesture (`touch`, `scroll`, `type`).
-class InteractionOutcome {
+class InteractionOutcome extends RenderCardOutcome {
   const InteractionOutcome({
-    required this.ok,
-    this.widthPx = 0,
-    this.heightPx = 0,
-    this.renderMs = 0,
+    required super.ok,
+    super.widthPx,
+    super.heightPx,
+    super.renderMs,
+    super.failure,
+    super.message,
     this.needChoose = false,
-    this.failure,
-    this.message,
+    this.remounted = false,
     this.aim,
     this.matches,
     this.extra = const {},
   });
 
-  final bool ok;
-  final int widthPx;
-  final int heightPx;
-  final int renderMs;
   final bool needChoose;
-  final String? failure;
-  final String? message;
+
+  /// The gesture started from the initial widget state, because another card or
+  /// a reload had replaced this one in the engine.
+  final bool remounted;
   final Map<String, Object?>? aim;
   final List<Object?>? matches;
   final Map<String, Object?> extra;
@@ -71,60 +109,29 @@ class InteractionOutcome {
 /// Abstract backend connecting `DaemonState` to either the real Flutter engine
 /// or a deterministic fake in unit/contract tests.
 abstract class PreviewRenderBackend {
-  Future<RenderCardOutcome> renderPreview({
-    required PreviewDefinition preview,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
-    InsetEdges? padding,
-    bool showSystemUi = false,
-    String lookBar = 'aosp',
-  });
+  Future<RenderCardOutcome> renderPreview(RenderTarget target);
 
   /// Loads the changed files, each with the previews that it declares now.
   Future<ReloadOutcome> reloadFiles(
     Map<String, List<PreviewDefinition>> previewsByFile,
   );
 
-  Future<InteractionOutcome> touch({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> touch(
+    RenderTarget target, {
     String? at,
     int? x,
     int? y,
   });
 
-  Future<InteractionOutcome> scroll({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> scroll(
+    RenderTarget target, {
     double? screens,
     bool horizontal = false,
     String? at,
     String? until,
   });
 
-  Future<InteractionOutcome> type({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
-    required String text,
-  });
+  Future<InteractionOutcome> type(RenderTarget target, {required String text});
 
   Future<void> dispose();
 }
@@ -236,8 +243,9 @@ class CardRenderState {
   String? message;
 
   String get previewId => definition.id;
-  String get imageUrl => '/$previewId-0.png?t=$revision';
-  String get treeUrl => '/$previewId-0.viewinfo.json?t=$revision';
+  String get key => definition.key;
+  String get imageUrl => '/$key-0.png?t=$revision';
+  String get treeUrl => '/$key-0.viewinfo.json?t=$revision';
 
   Map<String, Object?> toBoardCardJson({required bool isFocus}) => {
         'index': index,
@@ -283,8 +291,8 @@ class CardRenderState {
         'height': rendered ? heightPx : null,
         'imageUrl': rendered ? imageUrl : null,
         'treeUrl': rendered ? treeUrl : null,
-        'image': rendered ? p.join(outDir.path, '$previewId-0.png') : null,
-        'tree': rendered ? p.join(outDir.path, '$previewId-0.viewinfo.json') : null,
+        'image': rendered ? p.join(outDir.path, '$key-0.png') : null,
+        'tree': rendered ? p.join(outDir.path, '$key-0.viewinfo.json') : null,
         'taskMs': renderMs,
         'renderMs': renderMs,
         'phases': const <String, Object?>{},
@@ -365,9 +373,10 @@ class DaemonState {
   Stream<Map<String, Object?>> get events => _eventsController.stream;
   Stream<List<int>> get frameStream => _frameController.stream;
 
-  File imageFile(String previewId) => File(p.join(outDir.path, '$previewId-0.png'));
-  File treeFile(String previewId) =>
-      File(p.join(outDir.path, '$previewId-0.viewinfo.json'));
+  File imageFile(CardRenderState card) =>
+      File(p.join(outDir.path, '${card.key}-0.png'));
+  File treeFile(CardRenderState card) =>
+      File(p.join(outDir.path, '${card.key}-0.viewinfo.json'));
 
   /// Opens [target] (file path or preview symbol) and renders its cards.
   Future<Map<String, Object?>> show(
@@ -375,7 +384,16 @@ class DaemonState {
     int? indexArg,
     String by = 'cli',
   }) => _exclusive(() async {
-    final resolvedFile = _resolveTargetFile(target);
+    final matches = _findTargetFiles(target);
+    if (matches.length > 1) {
+      return {
+        'ok': false,
+        'failure': 'AMBIGUOUS',
+        'message': 'More than one file matches $target. Pass the path of one: '
+            '${matches.join(', ')}',
+      };
+    }
+    final resolvedFile = matches.firstOrNull;
     if (resolvedFile == null) {
       return {
         'ok': false,
@@ -414,7 +432,7 @@ class DaemonState {
 
     final cards = _cardsByFile[resolvedFile]!;
     for (final card in cards) {
-      await _renderCard(card, sizeOverride: null);
+      await _renderCard(card);
     }
 
     boardGen++;
@@ -426,8 +444,8 @@ class DaemonState {
       'ok': cards.every((c) => c.ok == true),
       'warnings': const <Object?>[],
       'preview': focusCard.definition.toJson(index: focusCard.index),
-      'image': focusCard.rendered ? imageFile(focusCard.previewId).path : null,
-      'tree': focusCard.rendered ? treeFile(focusCard.previewId).path : null,
+      'image': focusCard.rendered ? imageFile(focusCard).path : null,
+      'tree': focusCard.rendered ? treeFile(focusCard).path : null,
       'width': focusCard.widthPx,
       'height': focusCard.heightPx,
       'renderMs': focusCard.renderMs ?? 0,
@@ -497,10 +515,7 @@ class DaemonState {
     lastError = null;
     final cardsToRedraw = _cardsByFile[activeFile] ?? const <CardRenderState>[];
     for (final card in cardsToRedraw) {
-      await _renderCard(
-        card,
-        sizeOverride: (interactive && card.index == focusIndex) ? focusSize : null,
-      );
+      await _renderCard(card);
     }
     boardGen++;
     busy = false;
@@ -517,8 +532,8 @@ class DaemonState {
       'compile': {'ok': true, 'compileMs': reload.compileMs},
       if (focusCard != null) ...{
         'preview': focusCard.definition.toJson(index: focusCard.index),
-        'image': imageFile(focusCard.previewId).path,
-        'tree': treeFile(focusCard.previewId).path,
+        'image': imageFile(focusCard).path,
+        'tree': treeFile(focusCard).path,
         'imageUrl': focusCard.imageUrl,
         'treeUrl': focusCard.treeUrl,
         'width': focusCard.widthPx,
@@ -570,10 +585,7 @@ class DaemonState {
     }
     final card = cards[indexArg];
     if (force || !card.rendered || card.stale) {
-      await _renderCard(
-        card,
-        sizeOverride: (interactive && card.index == focusIndex) ? focusSize : null,
-      );
+      await _renderCard(card);
       _emitState();
     }
     return {
@@ -630,7 +642,7 @@ class DaemonState {
     }
 
     final card = cards[focusIndex];
-    await _renderCard(card, sizeOverride: focusSize);
+    await _renderCard(card);
     _emitState();
 
     return {
@@ -647,7 +659,7 @@ class DaemonState {
     systemUiChoice = choice;
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards != null && focusIndex < cards.length) {
-      await _renderCard(cards[focusIndex], sizeOverride: focusSize);
+      await _renderCard(cards[focusIndex]);
     }
     _emitState();
   });
@@ -669,7 +681,7 @@ class DaemonState {
     );
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards != null && focusIndex < cards.length) {
-      await _renderCard(cards[focusIndex], sizeOverride: focusSize);
+      await _renderCard(cards[focusIndex]);
     }
     _emitState();
     return {'ok': true};
@@ -686,20 +698,14 @@ class DaemonState {
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
     }
-    final (w, h, dpr, _, _) = _effectiveGeometry(card, focusSize);
+    final target = _targetFor(card);
     final outcome = await backend.touch(
-      previewId: card.previewId,
-      filePath: card.definition.filePath,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
-      widthDp: w,
-      heightDp: h,
-      pixelRatio: dpr,
+      target,
       at: at,
       x: x,
       y: y,
     );
-    _applyInteractionOutcome(card, outcome, w, h, dpr);
+    if (outcome.ok) _applyOutcome(card, target, outcome);
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
@@ -711,6 +717,7 @@ class DaemonState {
       if (outcome.aim != null) 'at': outcome.aim,
       'by': by,
       'settled': outcome.ok,
+      'remounted': outcome.remounted,
     };
   });
 
@@ -726,21 +733,15 @@ class DaemonState {
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
     }
-    final (w, h, dpr, _, _) = _effectiveGeometry(card, focusSize);
+    final target = _targetFor(card);
     final outcome = await backend.scroll(
-      previewId: card.previewId,
-      filePath: card.definition.filePath,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
-      widthDp: w,
-      heightDp: h,
-      pixelRatio: dpr,
+      target,
       screens: screens,
       horizontal: horizontal,
       at: at,
       until: until,
     );
-    _applyInteractionOutcome(card, outcome, w, h, dpr);
+    if (outcome.ok) _applyOutcome(card, target, outcome);
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
@@ -749,6 +750,7 @@ class DaemonState {
       if (outcome.message != null) 'error': outcome.message,
       'by': by,
       'settled': outcome.ok,
+      'remounted': outcome.remounted,
     };
   });
 
@@ -761,18 +763,12 @@ class DaemonState {
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
     }
-    final (w, h, dpr, _, _) = _effectiveGeometry(card, focusSize);
+    final target = _targetFor(card);
     final outcome = await backend.type(
-      previewId: card.previewId,
-      filePath: card.definition.filePath,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
-      widthDp: w,
-      heightDp: h,
-      pixelRatio: dpr,
+      target,
       text: text,
     );
-    _applyInteractionOutcome(card, outcome, w, h, dpr);
+    if (outcome.ok) _applyOutcome(card, target, outcome);
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
@@ -780,6 +776,7 @@ class DaemonState {
       if (outcome.message != null) 'error': outcome.message,
       'by': by,
       'settled': outcome.ok,
+      'remounted': outcome.remounted,
     };
   });
 
@@ -856,7 +853,7 @@ class DaemonState {
   });
 
   Map<String, Object?> closeTab(String target, {String by = 'http'}) {
-    final resolved = _resolveTargetFile(target) ?? target;
+    final resolved = _findTargetFiles(target).singleOrNull ?? target;
     final removed = openTabs.remove(resolved);
     if (activeFile == resolved) {
       activeFile = openTabs.isNotEmpty ? openTabs.last : null;
@@ -887,7 +884,7 @@ class DaemonState {
     final frontCount = cards.length < 3 ? cards.length : 3;
     for (var i = 0; i < frontCount; i++) {
       if (!cards[i].rendered || cards[i].stale) {
-        await _renderCard(cards[i], sizeOverride: null);
+        await _renderCard(cards[i]);
       }
     }
     return _galleryShotsJson(cards);
@@ -1040,7 +1037,7 @@ class DaemonState {
     final protectedIds = <String>{};
     for (final tab in openTabs) {
       for (final card in _cardsByFile[tab] ?? const <CardRenderState>[]) {
-        protectedIds.add(card.previewId);
+        protectedIds.add(card.key);
       }
     }
 
@@ -1157,68 +1154,55 @@ class DaemonState {
     _cardsByFile[filePath] = updated;
   }
 
-  Future<void> _renderCard(
-    CardRenderState card, {
-    ActiveScreenSize? sizeOverride,
-  }) async {
-    final (wDp, hDp, dpr, padding, lookBar) = _effectiveGeometry(card, sizeOverride);
-    final showSystemUi = (interactive && card.index == focusIndex)
-        ? (systemUiChoice == 'on' ||
-            (systemUiChoice == 'auto' && card.definition.showSystemUi))
-        : card.definition.showSystemUi;
-    final outcome = await backend.renderPreview(
+  Future<void> _renderCard(CardRenderState card) async {
+    final target = _targetFor(card);
+    card.stale = false;
+    _applyOutcome(card, target, await backend.renderPreview(target));
+  }
+
+  RenderTarget _targetFor(CardRenderState card) {
+    final isFocus = identical(card, _activeFocusCard());
+    final (wDp, hDp, dpr, padding, lookBar) =
+        _effectiveGeometry(card, isFocus ? focusSize : null);
+    return RenderTarget(
       preview: card.definition,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
+      imagePath: imageFile(card).path,
+      treePath: treeFile(card).path,
       widthDp: wDp,
       heightDp: hDp,
       pixelRatio: dpr,
       padding: padding,
-      showSystemUi: showSystemUi,
+      showSystemUi: interactive && isFocus
+          ? systemUiChoice == 'on' ||
+              (systemUiChoice == 'auto' && card.definition.showSystemUi)
+          : card.definition.showSystemUi,
       lookBar: lookBar,
     );
+  }
+
+  void _applyOutcome(
+    CardRenderState card,
+    RenderTarget target,
+    RenderCardOutcome outcome,
+  ) {
     card.ok = outcome.ok;
     card.rendered = outcome.ok;
-    card.stale = false;
     card.widthPx = outcome.widthPx;
     card.heightPx = outcome.heightPx;
-    card.widthDp = wDp;
-    card.heightDp = hDp;
-    card.pxPerDp = dpr;
+    card.widthDp = target.widthDp;
+    card.heightDp = target.heightDp;
+    card.pxPerDp = target.pixelRatio;
     card.renderMs = outcome.renderMs;
     card.failure = outcome.failure;
     card.message = outcome.message;
     card.revision = _revisionSeq++;
-    if (outcome.ok && interactive && card.index == focusIndex) {
-      _publishFocusFrame(card.previewId);
+    if (outcome.ok && interactive && identical(card, _activeFocusCard())) {
+      _publishFocusFrame(card);
     }
   }
 
-  void _applyInteractionOutcome(
-    CardRenderState card,
-    InteractionOutcome outcome,
-    double wDp,
-    double hDp,
-    double dpr,
-  ) {
-    if (outcome.ok) {
-      card.ok = true;
-      card.rendered = true;
-      card.widthPx = outcome.widthPx;
-      card.heightPx = outcome.heightPx;
-      card.widthDp = wDp;
-      card.heightDp = hDp;
-      card.pxPerDp = dpr;
-      card.renderMs = outcome.renderMs;
-      card.revision = _revisionSeq++;
-      if (interactive && card.index == focusIndex) {
-        _publishFocusFrame(card.previewId);
-      }
-    }
-  }
-
-  void _publishFocusFrame(String previewId) {
-    final png = imageFile(previewId);
+  void _publishFocusFrame(CardRenderState card) {
+    final png = imageFile(card);
     if (!png.existsSync()) return;
     final bytes = png.readAsBytesSync();
     lastFrameBytes = bytes;
@@ -1304,19 +1288,16 @@ class DaemonState {
     return cards[focusIndex];
   }
 
-  String? _resolveTargetFile(String target) {
+  List<String> _findTargetFiles(String target) {
     final asFile = File(target);
-    if (asFile.existsSync()) return p.normalize(asFile.absolute.path);
+    if (asFile.existsSync()) return [p.normalize(asFile.absolute.path)];
     final byBase = index.resolveByBasename(target);
-    if (byBase.length == 1) return byBase.single;
-    for (final entry in index.entries) {
-      for (final pr in entry.previews) {
-        if (pr.id == target || pr.symbolName == target) {
-          return entry.path;
-        }
-      }
-    }
-    return null;
+    if (byBase.isNotEmpty) return byBase;
+    return [
+      for (final entry in index.entries)
+        if (entry.previews.any((pr) => pr.id == target || pr.symbolName == target))
+          entry.path,
+    ];
   }
 
   Map<String, Object?> _recordSelection({
@@ -1343,8 +1324,8 @@ class DaemonState {
           ? null
           : {'x': bounds[0], 'y': bounds[1], 'w': bounds[2] - bounds[0], 'h': bounds[3] - bounds[1]},
       'preview': card?.definition.toJson(index: card.index),
-      'image': card != null ? imageFile(card.previewId).path : null,
-      'tree': card != null ? treeFile(card.previewId).path : null,
+      'image': card != null ? imageFile(card).path : null,
+      'tree': card != null ? treeFile(card).path : null,
       'interactive': interactive,
       'by': by,
       'at': DateTime.now().toIso8601String(),

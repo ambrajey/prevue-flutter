@@ -38,7 +38,7 @@ class BootstrapGenerator {
       final alias = aliasByFile[preview.filePath]!;
       final invocation = '$alias.${preview.symbolName}()';
       registry.writeln(
-        "  '${_escapeDartString(preview.id)}': () => $invocation,",
+        "  '${_escapeDartString(preview.key)}': () => $invocation,",
       );
     }
 
@@ -79,8 +79,19 @@ class _PrevueWidgetsBinding extends WidgetsFlutterBinding {
 }
 
 late final _PrevueWidgetsBinding _binding;
-final GlobalKey _repaintKey = GlobalKey();
-final GlobalKey _contentKey = GlobalKey();
+
+/// One mounted preview. The keys are its own: a shared key would move the widget
+/// state of one preview into the next.
+class _Mount {
+  _Mount(this.target);
+
+  /// What was mounted and at which size.
+  final String target;
+  final GlobalKey repaintKey = GlobalKey();
+  final GlobalKey contentKey = GlobalKey();
+}
+
+_Mount? _mount;
 String? _activePreviewId;
 double _activeWidthDp = 390.0;
 double _activeHeightDp = 844.0;
@@ -91,7 +102,6 @@ bool _activeShowSystemUi = false;
 String _activeLookBar = 'aosp';
 int _frameClockMs = 0;
 int _nextPointerId = 1;
-int _mountSeq = 0;
 List<Map<String, Object?>> _lastFlatNodes = <Map<String, Object?>>[];
 
 final List<String> _renderWarnings = <String>[];
@@ -255,21 +265,21 @@ Future<void> _handleRequest(HttpRequest request) async {
           _sendJson(request, res['ok'] == true ? 200 : 422, res);
           return;
         case '/touch':
-          final res = await _handleTouch(body);
+          final res = await _interact(body, _handleTouch);
           final code = res['need'] == 'choose' ? 409 : (res['ok'] == true ? 200 : 422);
           _sendJson(request, code, res);
           return;
         case '/scroll':
-          final res = await _handleScroll(body);
+          final res = await _interact(body, _handleScroll);
           _sendJson(request, res['ok'] == true ? 200 : 422, res);
           return;
         case '/type':
-          final res = await _handleType(body);
+          final res = await _interact(body, _handleType);
           _sendJson(request, res['ok'] == true ? 200 : 422, res);
           return;
         case '/reassemble':
+          await _unmount();
           await _binding.performReassemble();
-          await _pumpUntilSettled();
           _sendJson(request, 200, {'ok': true});
           return;
       }
@@ -281,6 +291,17 @@ Future<void> _handleRequest(HttpRequest request) async {
   }
 }
 
+/// Runs [gesture] and reports whether it had to mount the preview again, which
+/// means that it started from the initial widget state.
+Future<Map<String, Object?>> _interact(
+  Map<String, Object?> body,
+  Future<Map<String, Object?>> Function(Map<String, Object?>) gesture,
+) async {
+  final before = _mount;
+  final res = await gesture(body);
+  return {...res, 'remounted': !identical(before, _mount)};
+}
+
 void _sendJson(HttpRequest request, int status, Map<String, Object?> data) {
   request.response.statusCode = status;
   request.response.headers.contentType = ContentType.json;
@@ -289,23 +310,49 @@ void _sendJson(HttpRequest request, int status, Map<String, Object?> data) {
 }
 
 Future<Map<String, Object?>> _handleRender(Map<String, Object?> body) async {
-  final previewId = body['previewId'] as String?;
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  if (previewId == null || imagePath == null || treePath == null) {
-    return {'ok': false, 'error': 'previewId, imagePath and treePath are required'};
+  final error = await _mountTarget(body);
+  if (error != null) return error;
+  if (_fatalErrorKind != null) {
+    return {
+      'ok': false,
+      'failure': _fatalErrorKind,
+      'message': _fatalErrorMessage,
+      'warnings': List<String>.from(_renderWarnings),
+    };
   }
+  return _captureArtifacts(body);
+}
 
-  final builder = _previewRegistry[previewId];
+/// Mounts the preview that [body] describes and returns an error response if
+/// there is no such preview. An interaction passes [keepState] to continue with
+/// the state that the previous one left.
+Future<Map<String, Object?>?> _mountTarget(
+  Map<String, Object?> body, {
+  bool keepState = false,
+}) async {
+  final builder = _previewRegistry[body['preview']];
   if (builder == null) {
-    return {'ok': false, 'failure': 'NOT_FOUND', 'message': 'Preview not found: \$previewId'};
+    return {
+      'ok': false,
+      'failure': 'NOT_FOUND',
+      'message': 'Preview not found: \${body['previewId']}',
+    };
   }
 
   _resetErrorTracking();
-  _activePreviewId = previewId;
-  _activeWidthDp = (body['widthDp'] as num?)?.toDouble() ?? 390.0;
-  _activeHeightDp = (body['heightDp'] as num?)?.toDouble() ?? 844.0;
-  _activePixelRatio = (body['pixelRatio'] as num?)?.toDouble() ?? 2.0;
+  final target = jsonEncode([
+    for (final field in [
+      'preview', 'widthDp', 'heightDp', 'pixelRatio', 'padding', 'showSystemUi', 'lookBar',
+    ])
+      body[field],
+  ]);
+  if (keepState && _mount?.target == target) return null;
+
+  await _unmount();
+  _activePreviewId = body['previewId'] as String?;
+  _activeWidthDp = (body['widthDp'] as num).toDouble();
+  _activeHeightDp = (body['heightDp'] as num).toDouble();
+  _activePixelRatio = (body['pixelRatio'] as num).toDouble();
   _activeShowSystemUi = body['showSystemUi'] == true;
   _activeLookBar = (body['lookBar'] as String?) ?? 'aosp';
 
@@ -320,20 +367,28 @@ Future<Map<String, Object?>> _handleRender(Map<String, Object?> body) async {
         );
   _activeViewPadding = _activePadding;
 
-  _mountActivePreview(builder);
+  final mount = _mount = _Mount(target);
+  _mountActivePreview(mount, builder);
   await _pumpUntilSettled();
-  if (_fatalErrorKind != null) {
-    return {
-      'ok': false,
-      'failure': _fatalErrorKind,
-      'message': _fatalErrorMessage,
-      'warnings': List<String>.from(_renderWarnings),
-    };
-  }
-  return _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  _lastFlatNodes = _flattenNodes(_extractWidgetTree(_captureOrigin()));
+  return null;
 }
 
-void _mountActivePreview(Widget Function() builder) {
+/// Disposes the mounted preview before the next one starts, so that a late
+/// `dispose()` cannot touch what the next `initState()` has set up.
+Future<void> _unmount() async {
+  if (_mount == null) return;
+  _binding.attachRootWidget(_binding.wrapWithDefaultView(const SizedBox.shrink()));
+  await _pumpUntilSettled();
+  _mount = null;
+}
+
+RenderRepaintBoundary? _captureBoundary() =>
+    _mount?.repaintKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+
+Offset _captureOrigin() => _captureBoundary()?.localToGlobal(Offset.zero) ?? Offset.zero;
+
+void _mountActivePreview(_Mount mount, Widget Function() builder) {
   _binding.targetLogicalSize = Size(_activeWidthDp, _activeHeightDp);
   _binding.targetPixelRatio = _activePixelRatio;
   _binding.handleMetricsChanged();
@@ -356,11 +411,11 @@ void _mountActivePreview(Widget Function() builder) {
         child: Theme(
           data: ThemeData(useMaterial3: true, fontFamily: 'Roboto'),
           child: Overlay(
-            key: ValueKey<int>(++_mountSeq),
+            key: ObjectKey(mount),
             initialEntries: <OverlayEntry>[
               OverlayEntry(
                 builder: (_) => RepaintBoundary(
-                  key: _repaintKey,
+                  key: mount.repaintKey,
                   child: Stack(
                     children: [
                       Material(
@@ -369,7 +424,7 @@ void _mountActivePreview(Widget Function() builder) {
                           width: _activeWidthDp,
                           height: _activeHeightDp,
                           child: KeyedSubtree(
-                            key: _contentKey,
+                            key: mount.contentKey,
                             child: Builder(builder: (_) => builder()),
                           ),
                         ),
@@ -492,12 +547,11 @@ Future<void> _pumpUntilSettled({int minFrames = 2, int maxFrames = 60}) async {
   }
 }
 
-Future<Map<String, Object?>> _captureArtifacts({
-  required String imagePath,
-  required String treePath,
-}) async {
+Future<Map<String, Object?>> _captureArtifacts(Map<String, Object?> body) async {
+  final imagePath = body['imagePath'] as String;
+  final treePath = body['treePath'] as String;
   final sw = Stopwatch()..start();
-  final boundary = _repaintKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+  final boundary = _captureBoundary();
   if (boundary == null) {
     return {'ok': false, 'failure': 'EXCEPTION', 'message': 'RepaintBoundary not mounted'};
   }
@@ -517,8 +571,7 @@ Future<Map<String, Object?>> _captureArtifacts({
   await imgFile.parent.create(recursive: true);
   await imgFile.writeAsBytes(pngBytes, flush: true);
 
-  final boundaryOrigin = boundary.localToGlobal(Offset.zero);
-  final composeTree = _extractWidgetTree(boundaryOrigin);
+  final composeTree = _extractWidgetTree(_captureOrigin());
   _lastFlatNodes = _flattenNodes(composeTree);
 
   final treeJson = <String, Object?>{
@@ -544,7 +597,7 @@ Future<Map<String, Object?>> _captureArtifacts({
 }
 
 List<Map<String, Object?>> _extractWidgetTree(Offset origin) {
-  final rootElement = _contentKey.currentContext as Element?;
+  final rootElement = _mount?.contentKey.currentContext as Element?;
   if (rootElement == null) return const [];
 
   final delegate = InspectorSerializationDelegate(
@@ -721,13 +774,9 @@ List<Map<String, Object?>> _flattenNodes(List<Map<String, Object?>> roots) {
 }
 
 Future<Map<String, Object?>> _handleTouch(Map<String, Object?> body) async {
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  if (imagePath == null || treePath == null) {
-    return {'ok': false, 'error': 'imagePath and treePath are required'};
-  }
+  final error = await _mountTarget(body, keepState: true);
+  if (error != null) return error;
 
-  _resetErrorTracking();
   double? logicalX;
   double? logicalY;
   Map<String, Object?>? aimed;
@@ -756,7 +805,7 @@ Future<Map<String, Object?>> _handleTouch(Map<String, Object?> body) async {
   _binding.handlePointerEvent(PointerUpEvent(pointer: pointer, position: offset));
 
   await _pumpUntilSettled();
-  final capture = await _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  final capture = await _captureArtifacts(body);
   if (aimed != null) {
     capture['at'] = aimed;
   }
@@ -884,21 +933,16 @@ Map<String, Object?>? _findUntilMatch(Offset origin, String until) {
 }
 
 Future<Map<String, Object?>> _handleScroll(Map<String, Object?> body) async {
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  if (imagePath == null || treePath == null) {
-    return {'ok': false, 'error': 'imagePath and treePath are required'};
-  }
+  final error = await _mountTarget(body, keepState: true);
+  if (error != null) return error;
 
-  _resetErrorTracking();
   final horizontal = body['horizontal'] == true;
   final scrollable = _findScrollable(horizontal: horizontal);
   if (scrollable == null) {
     return {'ok': false, 'error': 'No Scrollable widget found in preview'};
   }
 
-  final boundary = _repaintKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-  final origin = boundary?.localToGlobal(Offset.zero) ?? Offset.zero;
+  final origin = _captureOrigin();
 
   final position = scrollable.position;
   final screens = (body['screens'] as num?)?.toDouble() ?? 1.0;
@@ -941,7 +985,7 @@ Future<Map<String, Object?>> _handleScroll(Map<String, Object?> body) async {
     await _pumpUntilSettled();
   }
 
-  final capture = await _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  final capture = await _captureArtifacts(body);
   final afterItems = _visibleTextItems(origin);
   final beforeSet = <String>{for (final it in beforeItems) '\${it['text']}|\${it['at']}'};
   final afterSet = <String>{for (final it in afterItems) '\${it['text']}|\${it['at']}'};
@@ -975,7 +1019,7 @@ ScrollableState? _findScrollable({bool horizontal = false}) {
     }
     el.visitChildElements(walk);
   }
-  final root = _contentKey.currentContext as Element?;
+  final root = _mount?.contentKey.currentContext as Element?;
   if (root != null) walk(root);
   if (candidates.isEmpty) return null;
 
@@ -998,14 +1042,10 @@ ScrollableState? _findScrollable({bool horizontal = false}) {
 }
 
 Future<Map<String, Object?>> _handleType(Map<String, Object?> body) async {
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  final text = body['text'] as String?;
-  if (imagePath == null || treePath == null || text == null) {
-    return {'ok': false, 'error': 'imagePath, treePath and text are required'};
-  }
+  final error = await _mountTarget(body, keepState: true);
+  if (error != null) return error;
 
-  _resetErrorTracking();
+  final text = body['text'] as String;
   final editable = _findEditableText();
   if (editable == null) {
     return {'ok': false, 'error': 'No EditableText field found in preview'};
@@ -1020,7 +1060,7 @@ Future<Map<String, Object?>> _handleType(Map<String, Object?> body) async {
     SelectionChangedCause.keyboard,
   );
   await _pumpUntilSettled();
-  return _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  return _captureArtifacts(body);
 }
 
 EditableTextState? _findEditableText() {
@@ -1037,7 +1077,7 @@ EditableTextState? _findEditableText() {
     }
     el.visitChildElements(walk);
   }
-  final root = _contentKey.currentContext as Element?;
+  final root = _mount?.contentKey.currentContext as Element?;
   if (root != null) walk(root);
   return found;
 }

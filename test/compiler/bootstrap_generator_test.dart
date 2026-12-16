@@ -58,8 +58,8 @@ void main() {
       );
 
       expect(source, contains("import 'file:///repo/lib/pearl_previews.dart' as prevue_target_0;"));
-      expect(source, contains("'HeaderPreview': () => prevue_target_0.headerPreview()"));
-      expect(source, contains("'DrinkCardPreview': () => prevue_target_0.DrinkCardPreview()"));
+      expect(source, contains("'${previews[0].key}': () => prevue_target_0.headerPreview()"));
+      expect(source, contains("'${previews[1].key}': () => prevue_target_0.DrinkCardPreview()"));
       expect(source, contains('PREVUE_HARNESS_PORT:'));
       expect(source, contains('RenderRepaintBoundary'));
       expect(source, contains('toImage('));
