@@ -7,6 +7,45 @@ import '../devices/device_specs.dart';
 import '../discovery/preview_locator.dart';
 import '../discovery/project_scanner.dart';
 
+/// One card as the engine draws it: the preview, its geometry and the files that
+/// receive the picture and the widget tree.
+class RenderTarget {
+  const RenderTarget({
+    required this.preview,
+    required this.imagePath,
+    required this.treePath,
+    required this.widthDp,
+    required this.heightDp,
+    required this.pixelRatio,
+    this.padding,
+    this.showSystemUi = false,
+    this.lookBar = 'aosp',
+  });
+
+  final PreviewDefinition preview;
+  final String imagePath;
+  final String treePath;
+  final double widthDp;
+  final double heightDp;
+  final double pixelRatio;
+  final InsetEdges? padding;
+  final bool showSystemUi;
+  final String lookBar;
+
+  Map<String, Object?> toJson() => {
+        'preview': preview.key,
+        'previewId': preview.id,
+        'imagePath': imagePath,
+        'treePath': treePath,
+        'widthDp': widthDp,
+        'heightDp': heightDp,
+        'pixelRatio': pixelRatio,
+        if (padding != null) 'padding': padding!.toJson(),
+        'showSystemUi': showSystemUi,
+        'lookBar': lookBar,
+      };
+}
+
 /// Outcome of rendering one preview card.
 class RenderCardOutcome {
   const RenderCardOutcome({
@@ -16,14 +55,27 @@ class RenderCardOutcome {
     this.renderMs = 0,
     this.failure,
     this.message,
-  });
+    this.warnings = const [],
+    this.settled = true,
+    bool? hasImage,
+  }) : hasImage = hasImage ?? ok;
 
+  /// The picture shows the current code and the preview reported no error.
   final bool ok;
+
+  /// A failed preview can still have a picture that shows the failure.
+  final bool hasImage;
   final int widthPx;
   final int heightPx;
   final int renderMs;
   final String? failure;
   final String? message;
+
+  /// Problems that leave the picture usable, each with a `kind` and a `message`.
+  final List<Map<String, Object?>> warnings;
+
+  /// False when the picture was taken during an animation or unfinished work.
+  final bool settled;
 }
 
 /// Outcome of compiling/reloading changed Dart files.
@@ -42,27 +94,29 @@ class ReloadOutcome {
 }
 
 /// Outcome of an interactive gesture (`touch`, `scroll`, `type`).
-class InteractionOutcome {
+class InteractionOutcome extends RenderCardOutcome {
   const InteractionOutcome({
-    required this.ok,
-    this.widthPx = 0,
-    this.heightPx = 0,
-    this.renderMs = 0,
+    required super.ok,
+    super.widthPx,
+    super.heightPx,
+    super.renderMs,
+    super.failure,
+    super.message,
+    super.warnings,
+    super.settled,
+    super.hasImage,
     this.needChoose = false,
-    this.failure,
-    this.message,
+    this.remounted = false,
     this.aim,
     this.matches,
     this.extra = const {},
   });
 
-  final bool ok;
-  final int widthPx;
-  final int heightPx;
-  final int renderMs;
   final bool needChoose;
-  final String? failure;
-  final String? message;
+
+  /// The gesture started from the initial widget state, because another card or
+  /// a reload had replaced this one in the engine.
+  final bool remounted;
   final Map<String, Object?>? aim;
   final List<Object?>? matches;
   final Map<String, Object?> extra;
@@ -71,60 +125,29 @@ class InteractionOutcome {
 /// Abstract backend connecting `DaemonState` to either the real Flutter engine
 /// or a deterministic fake in unit/contract tests.
 abstract class PreviewRenderBackend {
-  Future<RenderCardOutcome> renderPreview({
-    required PreviewDefinition preview,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
-    InsetEdges? padding,
-    bool showSystemUi = false,
-    String lookBar = 'aosp',
-  });
+  Future<RenderCardOutcome> renderPreview(RenderTarget target);
 
-  Future<ReloadOutcome> reloadFile({
-    required String filePath,
-    required List<PreviewDefinition> previews,
-  });
+  /// Loads the changed files, each with the previews that it declares now.
+  Future<ReloadOutcome> reloadFiles(
+    Map<String, List<PreviewDefinition>> previewsByFile,
+  );
 
-  Future<InteractionOutcome> touch({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> touch(
+    RenderTarget target, {
     String? at,
     int? x,
     int? y,
   });
 
-  Future<InteractionOutcome> scroll({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> scroll(
+    RenderTarget target, {
     double? screens,
     bool horizontal = false,
     String? at,
     String? until,
   });
 
-  Future<InteractionOutcome> type({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
-    required String text,
-  });
+  Future<InteractionOutcome> type(RenderTarget target, {required String text});
 
   Future<void> dispose();
 }
@@ -218,6 +241,8 @@ class CardRenderState {
     this.revision = 0,
     this.failure,
     this.message,
+    this.warnings = const [],
+    this.settled = true,
   });
 
   final int index;
@@ -234,10 +259,13 @@ class CardRenderState {
   int revision;
   String? failure;
   String? message;
+  List<Map<String, Object?>> warnings;
+  bool settled;
 
   String get previewId => definition.id;
-  String get imageUrl => '/$previewId-0.png?t=$revision';
-  String get treeUrl => '/$previewId-0.viewinfo.json?t=$revision';
+  String get key => definition.key;
+  String get imageUrl => '/$key-0.png?t=$revision';
+  String get treeUrl => '/$key-0.viewinfo.json?t=$revision';
 
   Map<String, Object?> toBoardCardJson({required bool isFocus}) => {
         'index': index,
@@ -276,15 +304,17 @@ class CardRenderState {
         'paramIndex': 0,
         'paramCount': 1,
         'paramLabel': null,
-        'ok': ok,
+        'ok': stale ? false : ok,
         'failure': failure,
         'message': message,
+        'warnings': warnings,
+        'settled': settled,
         'width': rendered ? widthPx : null,
         'height': rendered ? heightPx : null,
         'imageUrl': rendered ? imageUrl : null,
         'treeUrl': rendered ? treeUrl : null,
-        'image': rendered ? p.join(outDir.path, '$previewId-0.png') : null,
-        'tree': rendered ? p.join(outDir.path, '$previewId-0.viewinfo.json') : null,
+        'image': rendered ? p.join(outDir.path, '$key-0.png') : null,
+        'tree': rendered ? p.join(outDir.path, '$key-0.viewinfo.json') : null,
         'taskMs': renderMs,
         'renderMs': renderMs,
         'phases': const <String, Object?>{},
@@ -311,6 +341,7 @@ class DaemonState {
         _syncCardsForFile(entry.path, entry.previews);
       }
     }
+    _takeChangedFiles();
   }
 
   final ProjectInfo project;
@@ -347,20 +378,51 @@ class DaemonState {
   final _frameController = StreamController<List<int>>.broadcast();
   final _waiters = <Completer<Map<String, Object?>>>[];
 
+  /// A watcher result that no `wait` has returned yet.
+  Map<String, Object?>? _undelivered;
+
+  /// The state of each file when its last compile started.
+  final _stamps = <String, String>{};
+
+  Future<void> _lastOperation = Future<void>.value();
+
+  /// Runs [operation] after every earlier one ends. The engine holds one mounted
+  /// preview, so overlapping operations would draw into each other's files.
+  /// Not reentrant: an operation must not start another one.
+  Future<T> _exclusive<T>(Future<T> Function() operation) {
+    final result = _lastOperation.then((_) => operation()).whenComplete(() {
+      if (!busy) return;
+      busy = false;
+      _emitState();
+    });
+    _lastOperation = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   Stream<Map<String, Object?>> get events => _eventsController.stream;
   Stream<List<int>> get frameStream => _frameController.stream;
 
-  File imageFile(String previewId) => File(p.join(outDir.path, '$previewId-0.png'));
-  File treeFile(String previewId) =>
-      File(p.join(outDir.path, '$previewId-0.viewinfo.json'));
+  File imageFile(CardRenderState card) =>
+      File(p.join(outDir.path, '${card.key}-0.png'));
+  File treeFile(CardRenderState card) =>
+      File(p.join(outDir.path, '${card.key}-0.viewinfo.json'));
 
   /// Opens [target] (file path or preview symbol) and renders its cards.
   Future<Map<String, Object?>> show(
     String target, {
     int? indexArg,
     String by = 'cli',
-  }) async {
-    final resolvedFile = _resolveTargetFile(target);
+  }) => _exclusive(() async {
+    final matches = _findTargetFiles(target);
+    if (matches.length > 1) {
+      return {
+        'ok': false,
+        'failure': 'AMBIGUOUS',
+        'message': 'More than one file matches $target. Pass the path of one: '
+            '${matches.join(', ')}',
+      };
+    }
+    final resolvedFile = matches.firstOrNull;
     if (resolvedFile == null) {
       return {
         'ok': false,
@@ -377,6 +439,10 @@ class DaemonState {
         'message': 'No previews found in ${p.basename(resolvedFile)}',
       };
     }
+
+    final changed = _takeChangedFiles();
+    _stamps[resolvedFile] = _stampOf(resolvedFile);
+    if (changed.isNotEmpty) await _compile(changed);
 
     _syncCardsForFile(resolvedFile, discovered);
     final openedNew = !openTabs.contains(resolvedFile);
@@ -399,7 +465,7 @@ class DaemonState {
 
     final cards = _cardsByFile[resolvedFile]!;
     for (final card in cards) {
-      await _renderCard(card, sizeOverride: null);
+      await _renderCard(card);
     }
 
     boardGen++;
@@ -407,18 +473,19 @@ class DaemonState {
     await pruneOutArtifacts();
 
     final focusCard = cards[focusIndex];
+    final failedCard = cards.where((c) => c.ok != true).firstOrNull;
     final result = <String, Object?>{
       'ok': cards.every((c) => c.ok == true),
-      'warnings': const <Object?>[],
+      'warnings': _warningsOf(cards),
       'preview': focusCard.definition.toJson(index: focusCard.index),
-      'image': focusCard.rendered ? imageFile(focusCard.previewId).path : null,
-      'tree': focusCard.rendered ? treeFile(focusCard.previewId).path : null,
+      'image': focusCard.rendered ? imageFile(focusCard).path : null,
+      'tree': focusCard.rendered ? treeFile(focusCard).path : null,
       'width': focusCard.widthPx,
       'height': focusCard.heightPx,
       'renderMs': focusCard.renderMs ?? 0,
       'status': focusCard.ok == true ? 'SUCCESS' : 'FAILED',
-      'failure': focusCard.failure,
-      'message': focusCard.message,
+      'failure': failedCard?.failure,
+      'message': failedCard?.message,
       'by': by,
       'imageUrl': focusCard.rendered ? focusCard.imageUrl : null,
       'treeUrl': focusCard.rendered ? focusCard.treeUrl : null,
@@ -431,23 +498,73 @@ class DaemonState {
       ],
     };
     lastResult = result;
+    _undelivered = null;
+    if (changed.isNotEmpty) _completeWaiters(result);
     _emitState();
     return result;
-  }
+  });
 
   /// Handles file save hot-reload for [files] and wakes any pending `wait` callers.
   Future<Map<String, Object?>> reloadFiles(
     List<String> files, {
-    String by = 'watcher',
-  }) async {
+    String by = 'cli',
+  }) => _exclusive(() async {
     if (files.isEmpty) {
       return {'ok': true, 'unchanged': true, 'files': const <String>[]};
     }
+    final saved = {for (final file in files) p.normalize(file)};
+    for (final file in saved) {
+      _stamps[file] = _stampOf(file);
+    }
+    _undelivered = null;
+    return _reload({...saved, ..._takeChangedFiles()}, by: by);
+  });
 
-    final targetFile = p.normalize(files.first);
-    final previews = _locator.locateInFile(targetFile);
-    if (previews.isNotEmpty) {
-      _syncCardsForFile(targetFile, previews);
+  /// Renders the files that changed on the disk. Does nothing if an operation
+  /// has already rendered them.
+  Future<void> syncDisk() => _exclusive(() async {
+    final changed = _takeChangedFiles();
+    if (changed.isEmpty) return;
+    final somebodyWaits = _waiters.isNotEmpty;
+    final result = await _reload(changed, by: 'watcher');
+    _undelivered = somebodyWaits ? null : result;
+  });
+
+  /// Returns the Dart files that changed since their last compile, and [saved]
+  /// files that were never compiled. The caller must compile them.
+  Set<String> _takeChangedFiles({Iterable<String> saved = const []}) {
+    final lib = Directory(p.join(project.rootPath, 'lib'));
+    final files = {
+      if (lib.existsSync())
+        for (final entity in lib.listSync(recursive: true))
+          if (entity is File && entity.path.endsWith('.dart'))
+            p.normalize(entity.path),
+      ..._stamps.keys,
+      ...saved,
+    };
+    final changed = <String>{};
+    for (final file in files) {
+      final stamp = _stampOf(file);
+      if (_stamps[file] == stamp) continue;
+      _stamps[file] = stamp;
+      changed.add(file);
+    }
+    return changed;
+  }
+
+  static String _stampOf(String file) {
+    final stat = File(file).statSync();
+    return '${stat.type}:${stat.modified.microsecondsSinceEpoch}:${stat.size}';
+  }
+
+  /// Compiles [files] and marks the pictures that they can affect.
+  Future<ReloadOutcome> _compile(Set<String> files) async {
+    final previewsByFile = {
+      for (final file in files)
+        if (file.endsWith('.dart')) file: _locator.locateInFile(file),
+    };
+    for (final MapEntry(key: file, value: previews) in previewsByFile.entries) {
+      if (previews.isNotEmpty) _syncCardsForFile(file, previews);
     }
     index = await _scanner.scan(project);
     _emitUiEvent({'kind': 'previewFiles'});
@@ -456,10 +573,20 @@ class DaemonState {
     busy = true;
     _emitState();
 
-    final reload = await backend.reloadFile(
-      filePath: targetFile,
-      previews: previews,
-    );
+    final reload = previewsByFile.isEmpty
+        ? const ReloadOutcome(ok: true)
+        : await backend.reloadFiles(previewsByFile);
+    for (final card in _cardsByFile.values.expand((cards) => cards)) {
+      card.stale = card.rendered;
+    }
+    return reload;
+  }
+
+  Future<Map<String, Object?>> _reload(
+    Set<String> files, {
+    required String by,
+  }) async {
+    final reload = await _compile(files);
     if (!reload.ok) {
       busy = false;
       lastError = reload.message ?? 'Compilation failed';
@@ -480,10 +607,7 @@ class DaemonState {
     lastError = null;
     final cardsToRedraw = _cardsByFile[activeFile] ?? const <CardRenderState>[];
     for (final card in cardsToRedraw) {
-      await _renderCard(
-        card,
-        sizeOverride: (interactive && card.index == focusIndex) ? focusSize : null,
-      );
+      await _renderCard(card);
     }
     boardGen++;
     busy = false;
@@ -492,16 +616,20 @@ class DaemonState {
     final focusCard = cardsToRedraw.isNotEmpty && focusIndex < cardsToRedraw.length
         ? cardsToRedraw[focusIndex]
         : null;
+    final failedCard = cardsToRedraw.where((c) => c.ok != true).firstOrNull;
     final res = <String, Object?>{
-      'ok': cardsToRedraw.every((c) => c.ok == true),
+      'ok': failedCard == null,
+      'failure': failedCard?.failure,
+      'message': failedCard?.message,
+      'warnings': _warningsOf(cardsToRedraw),
       'file': activeFile,
       'gen': boardGen,
       'complete': true,
       'compile': {'ok': true, 'compileMs': reload.compileMs},
       if (focusCard != null) ...{
         'preview': focusCard.definition.toJson(index: focusCard.index),
-        'image': imageFile(focusCard.previewId).path,
-        'tree': treeFile(focusCard.previewId).path,
+        'image': focusCard.rendered ? imageFile(focusCard).path : null,
+        'tree': focusCard.rendered ? treeFile(focusCard).path : null,
         'imageUrl': focusCard.imageUrl,
         'treeUrl': focusCard.treeUrl,
         'width': focusCard.widthPx,
@@ -517,14 +645,39 @@ class DaemonState {
     return res;
   }
 
-  /// Waits for the next reload/render cycle (or returns immediately if already
-  /// recently settled within `wait` semantics when requested).
+  /// Returns the result that includes the saved [files]. Without files, returns
+  /// the result that no `wait` has returned yet, or waits for the next save.
   Future<Map<String, Object?>> awaitRender({
+    List<String> files = const [],
     Duration timeout = const Duration(seconds: 30),
   }) async {
     final sw = Stopwatch()..start();
     final completer = Completer<Map<String, Object?>>();
-    _waiters.add(completer);
+    final ready = await _exclusive(() async {
+      final saved = files.map(p.normalize).toSet();
+      final missing = saved.where(
+        (file) => !_stamps.containsKey(file) && !File(file).existsSync(),
+      );
+      if (missing.isNotEmpty) {
+        return <String, Object?>{
+          'ok': false,
+          'failure': 'NOT_FOUND',
+          'message': 'No such file: ${missing.join(', ')}',
+        };
+      }
+      final changed = _takeChangedFiles(saved: saved);
+      final result = changed.isNotEmpty
+          ? await _reload(changed, by: 'cli')
+          : _undelivered;
+      _undelivered = null;
+      if (result != null) return result;
+      if (saved.isNotEmpty) return {...?lastResult, 'unchanged': true};
+      _waiters.add(completer);
+      return null;
+    });
+    if (ready != null) {
+      return {...ready, 'waitedMs': sw.elapsedMilliseconds, 'tab': activeFile};
+    }
     try {
       final res = await completer.future.timeout(timeout);
       return {...res, 'waitedMs': sw.elapsedMilliseconds, 'tab': activeFile};
@@ -533,7 +686,7 @@ class DaemonState {
       return {
         'ok': false,
         'failure': 'TIMEOUT',
-        'message': 'Timed out waiting for save/render after ${timeout.inSeconds}s',
+        'message': 'No file was saved in ${timeout.inMilliseconds} ms',
         'waitedMs': sw.elapsedMilliseconds,
         'stale': const <String, Object?>{},
         'board': toCliBoardJson(),
@@ -546,17 +699,14 @@ class DaemonState {
     int indexArg, {
     bool force = false,
     String by = 'viewer',
-  }) async {
+  }) => _exclusive(() async {
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards == null || indexArg < 0 || indexArg >= cards.length) {
       return {'ok': false, 'error': 'Card index $indexArg out of range'};
     }
     final card = cards[indexArg];
     if (force || !card.rendered || card.stale) {
-      await _renderCard(
-        card,
-        sizeOverride: (interactive && card.index == focusIndex) ? focusSize : null,
-      );
+      await _renderCard(card);
       _emitState();
     }
     return {
@@ -564,7 +714,7 @@ class DaemonState {
       'ok': card.ok == true,
       'by': by,
     };
-  }
+  });
 
   /// Enters or exits interactive focus mode on card [indexArg].
   Future<Map<String, Object?>> setFocus({
@@ -577,7 +727,7 @@ class DaemonState {
     String? orientation,
     String? systemUi,
     String by = 'viewer',
-  }) async {
+  }) => _exclusive(() async {
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards == null || indexArg < 0 || indexArg >= cards.length) {
       return {'ok': false, 'error': 'Card index $indexArg out of range'};
@@ -613,7 +763,7 @@ class DaemonState {
     }
 
     final card = cards[focusIndex];
-    await _renderCard(card, sizeOverride: focusSize);
+    await _renderCard(card);
     _emitState();
 
     return {
@@ -623,17 +773,17 @@ class DaemonState {
       'interactive': true,
       'by': by,
     };
-  }
+  });
 
   /// Updates system UI chrome display mode for the focused card (`POST /viewer/systemUi`).
-  Future<void> setSystemUi(String choice) async {
+  Future<void> setSystemUi(String choice) => _exclusive(() async {
     systemUiChoice = choice;
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards != null && focusIndex < cards.length) {
-      await _renderCard(cards[focusIndex], sizeOverride: focusSize);
+      await _renderCard(cards[focusIndex]);
     }
     _emitState();
-  }
+  });
 
   /// Resizes the currently focused preview without changing focus state.
   Future<Map<String, Object?>> resize({
@@ -642,7 +792,7 @@ class DaemonState {
     bool folded = false,
     bool landscape = false,
     String? orientation,
-  }) async {
+  }) => _exclusive(() async {
     focusSize = _parseScreenSize(
       size: size,
       device: device,
@@ -652,11 +802,11 @@ class DaemonState {
     );
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards != null && focusIndex < cards.length) {
-      await _renderCard(cards[focusIndex], sizeOverride: focusSize);
+      await _renderCard(cards[focusIndex]);
     }
     _emitState();
     return {'ok': true};
-  }
+  });
 
   /// Dispatches a touch event to the active focused card.
   Future<Map<String, Object?>> touch({
@@ -664,25 +814,21 @@ class DaemonState {
     int? x,
     int? y,
     String by = 'viewer',
-  }) async {
+  }) => _exclusive(() async {
     final card = _activeFocusCard();
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
     }
-    final (w, h, dpr, _, _) = _effectiveGeometry(card, focusSize);
+    final target = _targetFor(card);
     final outcome = await backend.touch(
-      previewId: card.previewId,
-      filePath: card.definition.filePath,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
-      widthDp: w,
-      heightDp: h,
-      pixelRatio: dpr,
+      target,
       at: at,
       x: x,
       y: y,
     );
-    _applyInteractionOutcome(card, outcome, w, h, dpr);
+    if (outcome.ok || outcome.failure != null) {
+      _applyOutcome(card, target, outcome);
+    }
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
@@ -693,9 +839,10 @@ class DaemonState {
       if (outcome.message != null) 'error': outcome.message,
       if (outcome.aim != null) 'at': outcome.aim,
       'by': by,
-      'settled': outcome.ok,
+      'settled': outcome.settled,
+      'remounted': outcome.remounted,
     };
-  }
+  });
 
   /// Dispatches a scroll action to the active focused card.
   Future<Map<String, Object?>> scroll({
@@ -704,26 +851,22 @@ class DaemonState {
     String? at,
     String? until,
     String by = 'cli',
-  }) async {
+  }) => _exclusive(() async {
     final card = _activeFocusCard();
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
     }
-    final (w, h, dpr, _, _) = _effectiveGeometry(card, focusSize);
+    final target = _targetFor(card);
     final outcome = await backend.scroll(
-      previewId: card.previewId,
-      filePath: card.definition.filePath,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
-      widthDp: w,
-      heightDp: h,
-      pixelRatio: dpr,
+      target,
       screens: screens,
       horizontal: horizontal,
       at: at,
       until: until,
     );
-    _applyInteractionOutcome(card, outcome, w, h, dpr);
+    if (outcome.ok || outcome.failure != null) {
+      _applyOutcome(card, target, outcome);
+    }
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
@@ -731,40 +874,38 @@ class DaemonState {
       'ok': outcome.ok,
       if (outcome.message != null) 'error': outcome.message,
       'by': by,
-      'settled': outcome.ok,
+      'settled': outcome.settled,
+      'remounted': outcome.remounted,
     };
-  }
+  });
 
   /// Types [text] into the focused `EditableText` inside the active card.
   Future<Map<String, Object?>> type({
     required String text,
     String by = 'cli',
-  }) async {
+  }) => _exclusive(() async {
     final card = _activeFocusCard();
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
     }
-    final (w, h, dpr, _, _) = _effectiveGeometry(card, focusSize);
+    final target = _targetFor(card);
     final outcome = await backend.type(
-      previewId: card.previewId,
-      filePath: card.definition.filePath,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
-      widthDp: w,
-      heightDp: h,
-      pixelRatio: dpr,
+      target,
       text: text,
     );
-    _applyInteractionOutcome(card, outcome, w, h, dpr);
+    if (outcome.ok || outcome.failure != null) {
+      _applyOutcome(card, target, outcome);
+    }
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
       'ok': outcome.ok,
       if (outcome.message != null) 'error': outcome.message,
       'by': by,
-      'settled': outcome.ok,
+      'settled': outcome.settled,
+      'remounted': outcome.remounted,
     };
-  }
+  });
 
   /// Records a pointed widget click from the browser or CLI (`POST /viewer/point`).
   Map<String, Object?> point({
@@ -825,18 +966,21 @@ class DaemonState {
     _emitState();
   }
 
-  void switchTab(String key) {
-    if (openTabs.contains(key)) {
-      activeFile = key;
-      interactive = false;
-      focusSize = null;
-      focusIndex = 0;
-      _emitState();
+  Future<void> switchTab(String key) => _exclusive(() async {
+    if (!openTabs.contains(key)) return;
+    activeFile = key;
+    interactive = false;
+    focusSize = null;
+    focusIndex = 0;
+    _emitState();
+    for (final card in _cardsByFile[key] ?? const <CardRenderState>[]) {
+      if (card.stale) await _renderCard(card);
     }
-  }
+    _emitState();
+  });
 
   Map<String, Object?> closeTab(String target, {String by = 'http'}) {
-    final resolved = _resolveTargetFile(target) ?? target;
+    final resolved = _findTargetFiles(target).singleOrNull ?? target;
     final removed = openTabs.remove(resolved);
     if (activeFile == resolved) {
       activeFile = openTabs.isNotEmpty ? openTabs.last : null;
@@ -855,7 +999,7 @@ class DaemonState {
   }
 
   /// Returns rendered front thumbnails for gallery cards (`GET /gallery/card`).
-  Future<Map<String, Object?>?> galleryCard(String filePath) async {
+  Future<Map<String, Object?>?> galleryCard(String filePath) => _exclusive(() async {
     final normalized = p.normalize(filePath);
     final entry = index.entries
         .where((e) => p.normalize(e.path) == normalized)
@@ -866,12 +1010,12 @@ class DaemonState {
     final cards = _cardsByFile[entry.path]!;
     final frontCount = cards.length < 3 ? cards.length : 3;
     for (var i = 0; i < frontCount; i++) {
-      if (!cards[i].rendered) {
-        await _renderCard(cards[i], sizeOverride: null);
+      if (!cards[i].rendered || cards[i].stale) {
+        await _renderCard(cards[i]);
       }
     }
     return _galleryShotsJson(cards);
-  }
+  });
 
   Map<String, Object?> toViewerStateJson() {
     final repoLeaf = p.basename(project.rootPath);
@@ -985,6 +1129,7 @@ class DaemonState {
         'board': toCliBoardJson(),
         'size': focusSize?.toSizeJson(),
         'deviceInsets': focusSize?.toDeviceInsetsJson(),
+        'error': lastError,
       };
 
   Map<String, Object?>? toCliBoardJson() {
@@ -1019,7 +1164,7 @@ class DaemonState {
     final protectedIds = <String>{};
     for (final tab in openTabs) {
       for (final card in _cardsByFile[tab] ?? const <CardRenderState>[]) {
-        protectedIds.add(card.previewId);
+        protectedIds.add(card.key);
       }
     }
 
@@ -1051,6 +1196,12 @@ class DaemonState {
       }
     }
   }
+
+  List<Map<String, Object?>> _warningsOf(List<CardRenderState> cards) => [
+        for (final card in cards)
+          for (final warning in card.warnings)
+            {'index': card.index, 'previewId': card.previewId, ...warning},
+      ];
 
   List<Map<String, Object?>> _tabsCliJson() => [
         for (final tab in openTabs)
@@ -1130,74 +1281,65 @@ class DaemonState {
           revision: prev?.revision ?? 0,
           failure: prev?.failure,
           message: prev?.message,
+          warnings: prev?.warnings ?? const [],
+          settled: prev?.settled ?? true,
         ),
       );
     }
     _cardsByFile[filePath] = updated;
   }
 
-  Future<void> _renderCard(
-    CardRenderState card, {
-    ActiveScreenSize? sizeOverride,
-  }) async {
-    final (wDp, hDp, dpr, padding, lookBar) = _effectiveGeometry(card, sizeOverride);
-    final showSystemUi = (interactive && card.index == focusIndex)
-        ? (systemUiChoice == 'on' ||
-            (systemUiChoice == 'auto' && card.definition.showSystemUi))
-        : card.definition.showSystemUi;
-    final outcome = await backend.renderPreview(
+  Future<void> _renderCard(CardRenderState card) async {
+    final target = _targetFor(card);
+    card.stale = false;
+    _applyOutcome(card, target, await backend.renderPreview(target));
+  }
+
+  RenderTarget _targetFor(CardRenderState card) {
+    final isFocus = identical(card, _activeFocusCard());
+    final (wDp, hDp, dpr, padding, lookBar) =
+        _effectiveGeometry(card, isFocus ? focusSize : null);
+    return RenderTarget(
       preview: card.definition,
-      imagePath: imageFile(card.previewId).path,
-      treePath: treeFile(card.previewId).path,
+      imagePath: imageFile(card).path,
+      treePath: treeFile(card).path,
       widthDp: wDp,
       heightDp: hDp,
       pixelRatio: dpr,
       padding: padding,
-      showSystemUi: showSystemUi,
+      showSystemUi: interactive && isFocus
+          ? systemUiChoice == 'on' ||
+              (systemUiChoice == 'auto' && card.definition.showSystemUi)
+          : card.definition.showSystemUi,
       lookBar: lookBar,
     );
+  }
+
+  void _applyOutcome(
+    CardRenderState card,
+    RenderTarget target,
+    RenderCardOutcome outcome,
+  ) {
     card.ok = outcome.ok;
-    card.rendered = outcome.ok;
-    card.stale = false;
+    card.rendered = outcome.hasImage;
     card.widthPx = outcome.widthPx;
     card.heightPx = outcome.heightPx;
-    card.widthDp = wDp;
-    card.heightDp = hDp;
-    card.pxPerDp = dpr;
+    card.widthDp = target.widthDp;
+    card.heightDp = target.heightDp;
+    card.pxPerDp = target.pixelRatio;
     card.renderMs = outcome.renderMs;
     card.failure = outcome.failure;
     card.message = outcome.message;
+    card.warnings = outcome.warnings;
+    card.settled = outcome.settled;
     card.revision = _revisionSeq++;
-    if (outcome.ok && interactive && card.index == focusIndex) {
-      _publishFocusFrame(card.previewId);
+    if (outcome.hasImage && interactive && identical(card, _activeFocusCard())) {
+      _publishFocusFrame(card);
     }
   }
 
-  void _applyInteractionOutcome(
-    CardRenderState card,
-    InteractionOutcome outcome,
-    double wDp,
-    double hDp,
-    double dpr,
-  ) {
-    if (outcome.ok) {
-      card.ok = true;
-      card.rendered = true;
-      card.widthPx = outcome.widthPx;
-      card.heightPx = outcome.heightPx;
-      card.widthDp = wDp;
-      card.heightDp = hDp;
-      card.pxPerDp = dpr;
-      card.renderMs = outcome.renderMs;
-      card.revision = _revisionSeq++;
-      if (interactive && card.index == focusIndex) {
-        _publishFocusFrame(card.previewId);
-      }
-    }
-  }
-
-  void _publishFocusFrame(String previewId) {
-    final png = imageFile(previewId);
+  void _publishFocusFrame(CardRenderState card) {
+    final png = imageFile(card);
     if (!png.existsSync()) return;
     final bytes = png.readAsBytesSync();
     lastFrameBytes = bytes;
@@ -1283,19 +1425,16 @@ class DaemonState {
     return cards[focusIndex];
   }
 
-  String? _resolveTargetFile(String target) {
+  List<String> _findTargetFiles(String target) {
     final asFile = File(target);
-    if (asFile.existsSync()) return p.normalize(asFile.absolute.path);
+    if (asFile.existsSync()) return [p.normalize(asFile.absolute.path)];
     final byBase = index.resolveByBasename(target);
-    if (byBase.length == 1) return byBase.single;
-    for (final entry in index.entries) {
-      for (final pr in entry.previews) {
-        if (pr.id == target || pr.symbolName == target) {
-          return entry.path;
-        }
-      }
-    }
-    return null;
+    if (byBase.isNotEmpty) return byBase;
+    return [
+      for (final entry in index.entries)
+        if (entry.previews.any((pr) => pr.id == target || pr.symbolName == target))
+          entry.path,
+    ];
   }
 
   Map<String, Object?> _recordSelection({
@@ -1322,8 +1461,8 @@ class DaemonState {
           ? null
           : {'x': bounds[0], 'y': bounds[1], 'w': bounds[2] - bounds[0], 'h': bounds[3] - bounds[1]},
       'preview': card?.definition.toJson(index: card.index),
-      'image': card != null ? imageFile(card.previewId).path : null,
-      'tree': card != null ? treeFile(card.previewId).path : null,
+      'image': card != null ? imageFile(card).path : null,
+      'tree': card != null ? treeFile(card).path : null,
       'interactive': interactive,
       'by': by,
       'at': DateTime.now().toIso8601String(),

@@ -1,4 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
 
 /// Whether a discovered preview is a top-level function or a widget class.
 enum PreviewKind { function, widgetClass }
@@ -21,6 +25,14 @@ class PreviewDefinition {
   });
 
   final String id;
+
+  /// Unique in the project, unlike [id]: two files can declare the same name.
+  /// Names the artifacts and the harness registry entry.
+  String get key {
+    final file = sha256.convert(utf8.encode(p.normalize(filePath))).toString();
+    return '$id-${file.substring(0, 8)}';
+  }
+
   final String symbolName;
   final String displayName;
   final String group;

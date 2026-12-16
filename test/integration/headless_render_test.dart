@@ -1,13 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path/path.dart' as p;
-import 'package:prevue_flutter/src/compiler/flutter_toolchain.dart';
-import 'package:prevue_flutter/src/devices/device_specs.dart';
-import 'package:prevue_flutter/src/discovery/project_scanner.dart';
-import 'package:prevue_flutter/src/renderer/headless_session.dart';
 import 'package:prevue_flutter/src/server/daemon_state.dart';
 import 'package:test/test.dart';
+
+import '../support/engine_project.dart';
 
 (int, int) _readPngDimensions(List<int> bytes) {
   // PNG magic (8 bytes) + IHDR length (4 bytes) + "IHDR" (4 bytes) + width (4) + height (4)
@@ -34,79 +31,20 @@ List<Map<String, Object?>> _flattenTree(List<Object?> nodes) {
 
 void main() {
   group('Headless Flutter engine integration', () {
-    late Directory tempRoot;
-    late Directory projectDir;
-    late Directory outDir;
-    late Directory workspaceDir;
-    late FlutterToolchain toolchain;
-    late FlutterRenderBackend backend;
+    late EngineProject project;
     late DaemonState daemonState;
     late String previewsPath;
 
     setUp(() async {
-      tempRoot = await Directory.systemTemp.createTemp('prevue_integration_');
-      projectDir = Directory(p.join(tempRoot.path, 'pearl_app'));
-      outDir = Directory(p.join(tempRoot.path, 'out'));
-      workspaceDir = Directory(p.join(tempRoot.path, 'workspace'));
-      await projectDir.create(recursive: true);
-      await outDir.create(recursive: true);
-      await workspaceDir.create(recursive: true);
-
-      // Copy pearl_flutter fixture into isolated temp project so hot-reload edits stay local.
-      final fixtureDir =
-          p.join(Directory.current.path, 'fixtures', 'pearl_flutter');
-      await File(p.join(fixtureDir, 'pubspec.yaml'))
-          .copy(p.join(projectDir.path, 'pubspec.yaml'));
-      await Directory(p.join(projectDir.path, 'lib')).create(recursive: true);
-      previewsPath = p.join(projectDir.path, 'lib', 'pearl_previews.dart');
-      await File(p.join(fixtureDir, 'lib', 'pearl_previews.dart'))
-          .copy(previewsPath);
-
-      // Reuse the resolved package_config.json by updating its rootUri or copying .dart_tool.
-      final fixturePackageConfig = File(
-        p.join(fixtureDir, '.dart_tool', 'package_config.json'),
-      );
-      final targetDartTool = Directory(p.join(projectDir.path, '.dart_tool'));
-      await targetDartTool.create(recursive: true);
-      final configJson = jsonDecode(fixturePackageConfig.readAsStringSync())
-          as Map<String, Object?>;
-      final packages = (configJson['packages'] as List<Object?>)
-          .cast<Map<String, Object?>>();
-      for (final pkg in packages) {
-        if (pkg['name'] == 'pearl_flutter') {
-          pkg['rootUri'] = '../';
-        }
-      }
-      await File(p.join(targetDartTool.path, 'package_config.json'))
-          .writeAsString(jsonEncode(configJson));
-
-      toolchain = FlutterToolchain.resolve();
-      final project = ProjectScanner.findProjectRoot(projectDir.path)!;
-      final index = await ProjectScanner().scan(project);
-      final devices = DeviceSpecs.loadFromDirectory(
-        p.join(Directory.current.path, 'plugin', 'devices'),
-      );
-      backend = FlutterRenderBackend(
-        toolchain: toolchain,
-        project: project,
-        workspaceDir: workspaceDir,
-      );
-      daemonState = DaemonState(
-        project: project,
-        index: index,
-        devices: devices,
-        outDir: outDir,
-        viewerDir: Directory(p.join(Directory.current.path, 'plugin', 'viewer')),
-        backend: backend,
-      );
+      const previews = 'lib/pearl_previews.dart';
+      project = await EngineProject.create({
+        previews: EngineProject.fixtureSource(previews),
+      });
+      daemonState = project.state;
+      previewsPath = project.path(previews);
     });
 
-    tearDown(() async {
-      await daemonState.dispose();
-      if (await tempRoot.exists()) {
-        await tempRoot.delete(recursive: true);
-      }
-    });
+    tearDown(() => project.dispose());
 
     test(
       'renders real PNGs, extracts creationLocation trees, hot-reloads in memory, and handles touch --at',

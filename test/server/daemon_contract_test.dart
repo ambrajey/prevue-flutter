@@ -28,73 +28,42 @@ class FakeRenderBackend implements PreviewRenderBackend {
   ];
 
   @override
-  Future<RenderCardOutcome> renderPreview({
-    required PreviewDefinition preview,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
-    InsetEdges? padding,
-    bool showSystemUi = false,
-    String lookBar = 'aosp',
-  }) async {
+  Future<RenderCardOutcome> renderPreview(RenderTarget target) async {
     renderCalls++;
-    lastWidthDp = widthDp;
-    lastHeightDp = heightDp;
-    lastShowSystemUi = showSystemUi;
-    lastLookBar = lookBar;
-    await _writeFakeArtifacts(
-      previewId: preview.id,
-      filePath: preview.filePath,
-      imagePath: imagePath,
-      treePath: treePath,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
-    );
+    lastWidthDp = target.widthDp;
+    lastHeightDp = target.heightDp;
+    lastShowSystemUi = target.showSystemUi;
+    lastLookBar = target.lookBar;
+    final (widthPx, heightPx) = await _writeFakeArtifacts(target);
     return RenderCardOutcome(
       ok: true,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
+      widthPx: widthPx,
+      heightPx: heightPx,
       renderMs: 12,
     );
   }
 
   @override
-  Future<ReloadOutcome> reloadFile({
-    required String filePath,
-    required List<PreviewDefinition> previews,
-  }) async {
+  Future<ReloadOutcome> reloadFiles(
+    Map<String, List<PreviewDefinition>> previewsByFile,
+  ) async {
     return const ReloadOutcome(ok: true, compileMs: 45);
   }
 
   @override
-  Future<InteractionOutcome> touch({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> touch(
+    RenderTarget target, {
     String? at,
     int? x,
     int? y,
   }) async {
     touchCalls++;
     lastTouchAt = at;
-    await _writeFakeArtifacts(
-      previewId: previewId,
-      filePath: filePath,
-      imagePath: imagePath,
-      treePath: treePath,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
-    );
+    final (widthPx, heightPx) = await _writeFakeArtifacts(target);
     return InteractionOutcome(
       ok: true,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
+      widthPx: widthPx,
+      heightPx: heightPx,
       renderMs: 8,
       aim: at == null
           ? null
@@ -110,14 +79,8 @@ class FakeRenderBackend implements PreviewRenderBackend {
   }
 
   @override
-  Future<InteractionOutcome> scroll({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> scroll(
+    RenderTarget target, {
     double? screens,
     bool horizontal = false,
     String? at,
@@ -125,18 +88,11 @@ class FakeRenderBackend implements PreviewRenderBackend {
   }) async {
     scrollCalls++;
     lastScrollUntil = until;
-    await _writeFakeArtifacts(
-      previewId: previewId,
-      filePath: filePath,
-      imagePath: imagePath,
-      treePath: treePath,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
-    );
+    final (widthPx, heightPx) = await _writeFakeArtifacts(target);
     return InteractionOutcome(
       ok: true,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
+      widthPx: widthPx,
+      heightPx: heightPx,
       renderMs: 9,
       extra: {
         'moved': true,
@@ -162,46 +118,30 @@ class FakeRenderBackend implements PreviewRenderBackend {
   }
 
   @override
-  Future<InteractionOutcome> type({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required double widthDp,
-    required double heightDp,
-    required double pixelRatio,
+  Future<InteractionOutcome> type(
+    RenderTarget target, {
     required String text,
   }) async {
     typeCalls++;
-    await _writeFakeArtifacts(
-      previewId: previewId,
-      filePath: filePath,
-      imagePath: imagePath,
-      treePath: treePath,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
-    );
+    final (widthPx, heightPx) = await _writeFakeArtifacts(target);
     return InteractionOutcome(
       ok: true,
-      widthPx: (widthDp * pixelRatio).round(),
-      heightPx: (heightDp * pixelRatio).round(),
+      widthPx: widthPx,
+      heightPx: heightPx,
       renderMs: 7,
     );
   }
 
-  Future<void> _writeFakeArtifacts({
-    required String previewId,
-    required String filePath,
-    required String imagePath,
-    required String treePath,
-    required int widthPx,
-    required int heightPx,
-  }) async {
+  Future<(int, int)> _writeFakeArtifacts(RenderTarget target) async {
+    final imagePath = target.imagePath;
+    final filePath = target.preview.filePath;
+    final widthPx = (target.widthDp * target.pixelRatio).round();
+    final heightPx = (target.heightDp * target.pixelRatio).round();
     await File(imagePath).parent.create(recursive: true);
     await File(imagePath).writeAsBytes(fakePngBytes, flush: true);
-    await File(treePath).writeAsString(
+    await File(target.treePath).writeAsString(
       jsonEncode({
-        'previewId': previewId,
+        'previewId': target.preview.id,
         'image': imagePath,
         'imageSize': [widthPx, heightPx],
         'composeViewInfo': [
@@ -221,6 +161,7 @@ class FakeRenderBackend implements PreviewRenderBackend {
       }),
       flush: true,
     );
+    return (widthPx, heightPx);
   }
 
   @override

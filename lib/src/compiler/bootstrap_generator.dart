@@ -10,6 +10,7 @@ class BootstrapGenerator {
     required String projectRoot,
     required List<PreviewDefinition> previews,
     String? flutterRoot,
+    String assetsDir = '',
   }) {
     final normalizedRoot = p.normalize(projectRoot).replaceAll('\\', '/');
     final normalizedFlutterRoot =
@@ -38,7 +39,7 @@ class BootstrapGenerator {
       final alias = aliasByFile[preview.filePath]!;
       final invocation = '$alias.${preview.symbolName}()';
       registry.writeln(
-        "  '${_escapeDartString(preview.id)}': () => $invocation,",
+        "  '${_escapeDartString(preview.key)}': () => $invocation,",
       );
     }
 
@@ -58,6 +59,7 @@ import 'package:flutter/services.dart';
 $imports
 
 const String _kProjectRoot = '${_escapeDartString(normalizedRoot)}';
+const String _kAssetsDir = '${_escapeDartString(assetsDir)}';
 const String _kFlutterRoot = '${_escapeDartString(normalizedFlutterRoot)}';
 
 Map<String, Widget Function()> get _previewRegistry => <String, Widget Function()>{
@@ -67,6 +69,15 @@ $registry
 class _PrevueWidgetsBinding extends WidgetsFlutterBinding {
   Size targetLogicalSize = const Size(390, 844);
   double targetPixelRatio = 2.0;
+
+  // The harness pumps every frame itself, on its own clock. Engine frames would
+  // mix real time into the animations.
+  @override
+  void ensureFrameCallbacksRegistered() {}
+
+  @override
+  BinaryMessenger createBinaryMessenger() =>
+      _TrackingMessenger(super.createBinaryMessenger());
 
   @override
   ViewConfiguration createViewConfigurationFor(RenderView renderView) {
@@ -79,8 +90,167 @@ class _PrevueWidgetsBinding extends WidgetsFlutterBinding {
 }
 
 late final _PrevueWidgetsBinding _binding;
-final GlobalKey _repaintKey = GlobalKey();
-final GlobalKey _contentKey = GlobalKey();
+
+/// A one-shot timer up to this long belongs to the first picture. A longer one
+/// is a timeout or a poll.
+const Duration _kAwaitedTimer = Duration(seconds: 1);
+
+/// How long a preview must stay idle after its last asynchronous step.
+const Duration _kQuietTime = Duration(milliseconds: 100);
+const Duration _kSettleLimit = Duration(seconds: 3);
+
+/// An animation that runs for this many frames without other work is endless.
+const int _kAnimationFrames = 60;
+
+/// One mounted preview. The keys are its own: a shared key would move the widget
+/// state of one preview into the next.
+class _Mount {
+  _Mount(this.target);
+
+  static const Object _zoneKey = #prevueMount;
+  static _Mount? get current => Zone.current[_zoneKey] as _Mount?;
+
+  /// What was mounted and at which size.
+  final String target;
+  final GlobalKey repaintKey = GlobalKey();
+  final GlobalKey contentKey = GlobalKey();
+
+  final List<Map<String, Object?>> warnings = <Map<String, Object?>>[];
+  String? failure;
+  String? message;
+  bool settled = true;
+
+  int _pendingWork = 0;
+  final Stopwatch _sinceWork = Stopwatch();
+
+  /// Preview code runs in this zone, so a late error or a pending timer counts
+  /// for the preview that started it.
+  late final Zone zone = Zone.current.fork(
+    zoneValues: {_zoneKey: this},
+    specification: ZoneSpecification(
+      handleUncaughtError: (_, __, ___, error, stack) {
+        _logAsyncError(error, stack);
+        report(error, uncaught: true);
+      },
+      createTimer: (_, parent, zone, duration, callback) =>
+          duration > _kAwaitedTimer
+          ? parent.createTimer(zone, duration, callback)
+          : _AwaitedTimer(this, (done) => parent.createTimer(zone, duration, done), callback),
+      // Every `await` and `then` passes here. It is the only sign of work that
+      // has no timer and no platform message, such as a file read.
+      registerUnaryCallback: <R, T>(_, parent, zone, callback) {
+        _touch();
+        return parent.registerUnaryCallback(zone, callback);
+      },
+      runUnary: <R, T>(_, parent, zone, callback, argument) {
+        _touch();
+        return parent.runUnary(zone, callback, argument);
+      },
+    ),
+  );
+
+  void _touch() => _sinceWork
+    ..reset()
+    ..start();
+
+  void beginWork() {
+    _pendingWork++;
+    _touch();
+  }
+
+  void endWork() {
+    _pendingWork--;
+    _touch();
+  }
+
+  bool get isWorking =>
+      _pendingWork > 0 ||
+      PaintingBinding.instance.imageCache.pendingImageCount > 0 ||
+      (_sinceWork.isRunning && _sinceWork.elapsed < _kQuietTime);
+
+  void startReport() {
+    warnings.clear();
+    failure = null;
+    message = null;
+  }
+
+  /// A warning leaves the picture usable. Anything else fails the preview.
+  void report(Object error, {bool uncaught = false}) {
+    final text = error.toString();
+    if (text.contains('overflowed by')) {
+      _warn('OVERFLOW', text);
+    } else if (text.contains('MissingPluginException')) {
+      uncaught ? _warn('PLATFORM_CHANNEL', text) : _fail('PLATFORM_CHANNEL', text);
+    } else if (error is NetworkImageLoadException || error is SocketException) {
+      _warn('NETWORK', text);
+    } else if (text.contains('Unable to load asset')) {
+      _fail('ASSET', text);
+    } else {
+      _fail('EXCEPTION', text);
+    }
+  }
+
+  void _warn(String kind, String text) => warnings.add({'kind': kind, 'message': text});
+
+  void _fail(String kind, String text) {
+    failure ??= kind;
+    message ??= text;
+  }
+}
+
+class _AwaitedTimer implements Timer {
+  _AwaitedTimer(this._mount, Timer Function(void Function()) start, void Function() callback) {
+    _mount.beginWork();
+    _inner = start(() {
+      _mount.endWork();
+      callback();
+    });
+  }
+
+  final _Mount _mount;
+  late final Timer _inner;
+
+  @override
+  void cancel() {
+    if (_inner.isActive) _mount.endWork();
+    _inner.cancel();
+  }
+
+  @override
+  bool get isActive => _inner.isActive;
+
+  @override
+  int get tick => _inner.tick;
+}
+
+/// Counts the platform messages, asset loads included, that wait for a reply.
+class _TrackingMessenger implements BinaryMessenger {
+  const _TrackingMessenger(this._inner);
+
+  final BinaryMessenger _inner;
+
+  @override
+  Future<ByteData?>? send(String channel, ByteData? message) {
+    final mount = _Mount.current;
+    final reply = _inner.send(channel, message);
+    if (mount == null || reply == null) return reply;
+    mount.beginWork();
+    return reply.whenComplete(mount.endWork);
+  }
+
+  @override
+  Future<void> handlePlatformMessage(
+    String channel,
+    ByteData? data,
+    ui.PlatformMessageResponseCallback? callback,
+  ) => _inner.handlePlatformMessage(channel, data, callback);
+
+  @override
+  void setMessageHandler(String channel, MessageHandler? handler) =>
+      _inner.setMessageHandler(channel, handler);
+}
+
+_Mount? _mount;
 String? _activePreviewId;
 double _activeWidthDp = 390.0;
 double _activeHeightDp = 844.0;
@@ -91,41 +261,32 @@ bool _activeShowSystemUi = false;
 String _activeLookBar = 'aosp';
 int _frameClockMs = 0;
 int _nextPointerId = 1;
-int _mountSeq = 0;
 List<Map<String, Object?>> _lastFlatNodes = <Map<String, Object?>>[];
 
-final List<String> _renderWarnings = <String>[];
-String? _fatalErrorKind;
-String? _fatalErrorMessage;
-
-void _resetErrorTracking() {
-  _renderWarnings.clear();
-  _fatalErrorKind = null;
-  _fatalErrorMessage = null;
+void _logAsyncError(Object error, StackTrace stack) {
+  stderr.writeln('[prevue-harness] Uncaught async error: \$error\\n\$stack');
 }
 
-Future<void> main() async {
-  FlutterError.onError = (FlutterErrorDetails details) {
-    final msg = details.exceptionAsString();
-    stderr.writeln('[prevue-harness] FlutterError: \$msg');
-    if (details.exception is MissingPluginException ||
-        msg.contains('MissingPluginException')) {
-      _fatalErrorKind ??= 'PLATFORM_CHANNEL';
-      _fatalErrorMessage ??= msg;
-    } else if (msg.contains('overflowed by')) {
-      _renderWarnings.add(msg);
-    } else if (details.library == 'widgets library' ||
-        msg.contains('Exception')) {
-      _fatalErrorKind ??= 'EXCEPTION';
-      _fatalErrorMessage ??= msg;
-    } else {
-      _renderWarnings.add(msg);
-    }
+// `flutter_tester` exits on an error that nothing catches. The zone catches the
+// errors of preview code, the dispatcher catches the errors outside any zone.
+void main() {
+  runZonedGuarded(_serve, _logAsyncError);
+}
+
+Future<void> _serve() async {
+  ui.PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    _logAsyncError(error, stack);
+    return true;
   };
+  FlutterError.onError = (FlutterErrorDetails details) {
+    stderr.writeln('[prevue-harness] \$details');
+    (_Mount.current ?? _mount)?.report(details.exception);
+  };
+  EditableText.debugDeterministicCursor = true;
+  _writeAssetManifest();
   _binding = _PrevueWidgetsBinding();
   _binding.ensureSemantics();
   await _loadDefaultFonts();
-  await _loadProjectFonts();
 
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   stdout.writeln('PREVUE_HARNESS_PORT:\${server.port}');
@@ -165,60 +326,11 @@ Future<void> _loadDefaultFonts() async {
   await loadFamily('MaterialIcons', ['MaterialIcons-Regular.otf']);
 }
 
-Future<void> _loadProjectFonts() async {
-  if (_kProjectRoot.isEmpty) return;
-  final pubspec = File('\$_kProjectRoot/pubspec.yaml');
-  if (!pubspec.existsSync()) return;
-
-  final lines = pubspec.readAsLinesSync();
-  final familyAssets = <String, List<String>>{};
-  String? currentFamily;
-  var inFonts = false;
-
-  for (final raw in lines) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
-    final indent = raw.length - raw.trimLeft().length;
-    if (indent == 0 && trimmed != 'flutter:') {
-      inFonts = false;
-      currentFamily = null;
-      continue;
-    }
-    if (trimmed == 'fonts:') {
-      inFonts = true;
-      currentFamily = null;
-      continue;
-    }
-    if (!inFonts) continue;
-
-    final famMatch = RegExp(r'^-\\s*family:\\s*(.+)\$').firstMatch(trimmed);
-    if (famMatch != null) {
-      currentFamily = famMatch.group(1)!.replaceAll('"', '').replaceAll("'", '').trim();
-      familyAssets.putIfAbsent(currentFamily, () => <String>[]);
-      continue;
-    }
-    final assetMatch = RegExp(r'^-\\s*asset:\\s*(.+)\$').firstMatch(trimmed);
-    if (assetMatch != null && currentFamily != null) {
-      final asset = assetMatch.group(1)!.replaceAll('"', '').replaceAll("'", '').trim();
-      familyAssets[currentFamily]!.add(asset);
-    }
-  }
-
-  for (final entry in familyAssets.entries) {
-    final loader = FontLoader(entry.key);
-    var added = false;
-    for (final rel in entry.value) {
-      final file = File('\$_kProjectRoot/\$rel');
-      if (file.existsSync()) {
-        final bytes = await file.readAsBytes();
-        loader.addFont(Future<ByteData>.value(ByteData.sublistView(bytes)));
-        added = true;
-      }
-    }
-    if (added) {
-      await loader.load();
-    }
-  }
+void _writeAssetManifest() {
+  final json = File('\$_kAssetsDir/AssetManifest.json');
+  if (!json.existsSync()) return;
+  final encoded = const StandardMessageCodec().encodeMessage(jsonDecode(json.readAsStringSync()))!;
+  File('\$_kAssetsDir/AssetManifest.bin').writeAsBytesSync(Uint8List.sublistView(encoded));
 }
 
 Future<void> _handleRequest(HttpRequest request) async {
@@ -241,21 +353,21 @@ Future<void> _handleRequest(HttpRequest request) async {
           _sendJson(request, res['ok'] == true ? 200 : 422, res);
           return;
         case '/touch':
-          final res = await _handleTouch(body);
+          final res = await _interact(body, _handleTouch);
           final code = res['need'] == 'choose' ? 409 : (res['ok'] == true ? 200 : 422);
           _sendJson(request, code, res);
           return;
         case '/scroll':
-          final res = await _handleScroll(body);
+          final res = await _interact(body, _handleScroll);
           _sendJson(request, res['ok'] == true ? 200 : 422, res);
           return;
         case '/type':
-          final res = await _handleType(body);
+          final res = await _interact(body, _handleType);
           _sendJson(request, res['ok'] == true ? 200 : 422, res);
           return;
         case '/reassemble':
+          await _unmount();
           await _binding.performReassemble();
-          await _pumpUntilSettled();
           _sendJson(request, 200, {'ok': true});
           return;
       }
@@ -267,6 +379,17 @@ Future<void> _handleRequest(HttpRequest request) async {
   }
 }
 
+/// Runs [gesture] and reports whether it had to mount the preview again, which
+/// means that it started from the initial widget state.
+Future<Map<String, Object?>> _interact(
+  Map<String, Object?> body,
+  Future<Map<String, Object?>> Function(Map<String, Object?>) gesture,
+) async {
+  final before = _mount;
+  final res = await gesture(body);
+  return {...res, 'remounted': !identical(before, _mount)};
+}
+
 void _sendJson(HttpRequest request, int status, Map<String, Object?> data) {
   request.response.statusCode = status;
   request.response.headers.contentType = ContentType.json;
@@ -275,23 +398,42 @@ void _sendJson(HttpRequest request, int status, Map<String, Object?> data) {
 }
 
 Future<Map<String, Object?>> _handleRender(Map<String, Object?> body) async {
-  final previewId = body['previewId'] as String?;
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  if (previewId == null || imagePath == null || treePath == null) {
-    return {'ok': false, 'error': 'previewId, imagePath and treePath are required'};
-  }
+  final error = await _mountTarget(body);
+  return error ?? await _captureArtifacts(body);
+}
 
-  final builder = _previewRegistry[previewId];
+/// Mounts the preview that [body] describes and returns an error response if
+/// there is no such preview. An interaction passes [keepState] to continue with
+/// the state that the previous one left.
+Future<Map<String, Object?>?> _mountTarget(
+  Map<String, Object?> body, {
+  bool keepState = false,
+}) async {
+  final builder = _previewRegistry[body['preview']];
   if (builder == null) {
-    return {'ok': false, 'failure': 'NOT_FOUND', 'message': 'Preview not found: \$previewId'};
+    return {
+      'ok': false,
+      'failure': 'NOT_FOUND',
+      'message': 'Preview not found: \${body['previewId']}',
+    };
   }
 
-  _resetErrorTracking();
-  _activePreviewId = previewId;
-  _activeWidthDp = (body['widthDp'] as num?)?.toDouble() ?? 390.0;
-  _activeHeightDp = (body['heightDp'] as num?)?.toDouble() ?? 844.0;
-  _activePixelRatio = (body['pixelRatio'] as num?)?.toDouble() ?? 2.0;
+  final target = jsonEncode([
+    for (final field in [
+      'preview', 'widthDp', 'heightDp', 'pixelRatio', 'padding', 'showSystemUi', 'lookBar',
+    ])
+      body[field],
+  ]);
+  if (keepState && _mount?.target == target) {
+    _mount!.startReport();
+    return null;
+  }
+
+  await _unmount();
+  _activePreviewId = body['previewId'] as String?;
+  _activeWidthDp = (body['widthDp'] as num).toDouble();
+  _activeHeightDp = (body['heightDp'] as num).toDouble();
+  _activePixelRatio = (body['pixelRatio'] as num).toDouble();
   _activeShowSystemUi = body['showSystemUi'] == true;
   _activeLookBar = (body['lookBar'] as String?) ?? 'aosp';
 
@@ -306,20 +448,33 @@ Future<Map<String, Object?>> _handleRender(Map<String, Object?> body) async {
         );
   _activeViewPadding = _activePadding;
 
-  _mountActivePreview(builder);
-  await _pumpUntilSettled();
-  if (_fatalErrorKind != null) {
-    return {
-      'ok': false,
-      'failure': _fatalErrorKind,
-      'message': _fatalErrorMessage,
-      'warnings': List<String>.from(_renderWarnings),
-    };
-  }
-  return _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  final mount = _mount = _Mount(target);
+  mount.zone.run(() => _mountActivePreview(mount, builder));
+  await _settle();
+  _lastFlatNodes = _flattenNodes(_extractWidgetTree(_captureOrigin()));
+  return null;
 }
 
-void _mountActivePreview(Widget Function() builder) {
+/// Disposes the mounted preview before the next one starts, so that a late
+/// `dispose()` cannot touch what the next `initState()` has set up.
+Future<void> _unmount() async {
+  final mount = _mount;
+  if (mount == null) return;
+  _binding.attachRootWidget(_binding.wrapWithDefaultView(const SizedBox.shrink()));
+  mount.zone.run(_pumpFrame);
+  await Future<void>.delayed(Duration.zero);
+  _mount = null;
+  PaintingBinding.instance.imageCache
+    ..clear()
+    ..clearLiveImages();
+}
+
+RenderRepaintBoundary? _captureBoundary() =>
+    _mount?.repaintKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+
+Offset _captureOrigin() => _captureBoundary()?.localToGlobal(Offset.zero) ?? Offset.zero;
+
+void _mountActivePreview(_Mount mount, Widget Function() builder) {
   _binding.targetLogicalSize = Size(_activeWidthDp, _activeHeightDp);
   _binding.targetPixelRatio = _activePixelRatio;
   _binding.handleMetricsChanged();
@@ -342,11 +497,11 @@ void _mountActivePreview(Widget Function() builder) {
         child: Theme(
           data: ThemeData(useMaterial3: true, fontFamily: 'Roboto'),
           child: Overlay(
-            key: ValueKey<int>(++_mountSeq),
+            key: ObjectKey(mount),
             initialEntries: <OverlayEntry>[
               OverlayEntry(
                 builder: (_) => RepaintBoundary(
-                  key: _repaintKey,
+                  key: mount.repaintKey,
                   child: Stack(
                     children: [
                       Material(
@@ -355,7 +510,7 @@ void _mountActivePreview(Widget Function() builder) {
                           width: _activeWidthDp,
                           height: _activeHeightDp,
                           child: KeyedSubtree(
-                            key: _contentKey,
+                            key: mount.contentKey,
                             child: Builder(builder: (_) => builder()),
                           ),
                         ),
@@ -466,30 +621,70 @@ class _SystemChromePainter extends CustomPainter {
       oldDelegate.lookBar != lookBar || oldDelegate.padding != padding;
 }
 
-Future<void> _pumpUntilSettled({int minFrames = 2, int maxFrames = 60}) async {
-  for (var i = 0; i < maxFrames; i++) {
-    _frameClockMs += 16;
-    _binding.handleBeginFrame(Duration(milliseconds: _frameClockMs));
-    _binding.handleDrawFrame();
-    await Future<void>.delayed(Duration.zero);
-    if (i + 1 >= minFrames && !_binding.hasScheduledFrame) {
-      break;
+void _pumpFrame() {
+  _frameClockMs += 16;
+  _binding.handleBeginFrame(Duration(milliseconds: _frameClockMs));
+  _binding.handleDrawFrame();
+}
+
+/// Pumps frames until the preview has nothing left to do: no scheduled frame and
+/// no timer, asset or image on the way. Gives up on an endless animation.
+Future<void> _settle() async {
+  final mount = _mount!;
+  final clock = Stopwatch()..start();
+  var framesWithoutWork = 0;
+  for (var i = 0; ; i++) {
+    if (i < 2 || _binding.hasScheduledFrame) mount.zone.run(_pumpFrame);
+    final onlyWaits = mount.isWorking && !_binding.hasScheduledFrame;
+    await Future<void>.delayed(Duration(milliseconds: onlyWaits ? 2 : 0));
+
+    if (mount.isWorking) {
+      framesWithoutWork = 0;
+      if (clock.elapsed < _kSettleLimit) continue;
+      mount.settled = false;
+      return;
     }
+    mount.settled = !_binding.hasScheduledFrame;
+    if (i > 0 && mount.settled) return;
+    if (++framesWithoutWork >= _kAnimationFrames) return;
   }
 }
 
-Future<Map<String, Object?>> _captureArtifacts({
-  required String imagePath,
-  required String treePath,
-}) async {
-  final sw = Stopwatch()..start();
-  final boundary = _repaintKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-  if (boundary == null) {
-    return {'ok': false, 'failure': 'EXCEPTION', 'message': 'RepaintBoundary not mounted'};
+/// A build error is reported once, but its red box stays in later pictures.
+void _reportErrorWidgets(_Mount mount) {
+  void visit(Element element) {
+    final widget = element.widget;
+    if (widget is ErrorWidget) mount._fail('EXCEPTION', widget.message);
+    element.visitChildren(visit);
   }
 
-  final ui.Image image = await boundary.toImage(pixelRatio: _activePixelRatio);
-  final ByteData? byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+  mount.contentKey.currentContext?.visitChildElements(visit);
+}
+
+Future<Map<String, Object?>> _captureArtifacts(Map<String, Object?> body) async {
+  final mount = _mount!;
+  final imagePath = body['imagePath'] as String;
+  final treePath = body['treePath'] as String;
+  final sw = Stopwatch()..start();
+  ui.Image? image;
+  for (var attempt = 0; attempt < 3; attempt++) {
+    final boundary = _captureBoundary();
+    if (boundary == null || boundary.debugNeedsPaint) {
+      return {
+        'ok': false,
+        'failure': mount.failure ?? 'EXCEPTION',
+        'message': mount.message ?? 'The preview did not paint',
+        'warnings': mount.warnings,
+      };
+    }
+    image?.dispose();
+    image = await boundary.toImage(pixelRatio: _activePixelRatio);
+    // Work that the harness cannot track, such as file reads, can end meanwhile.
+    if (!mount.settled || !_binding.hasScheduledFrame) break;
+    await _settle();
+  }
+  _reportErrorWidgets(mount);
+  final ByteData? byteData = await image!.toByteData(format: ui.ImageByteFormat.png);
   final int widthPx = image.width;
   final int heightPx = image.height;
   image.dispose();
@@ -503,8 +698,7 @@ Future<Map<String, Object?>> _captureArtifacts({
   await imgFile.parent.create(recursive: true);
   await imgFile.writeAsBytes(pngBytes, flush: true);
 
-  final boundaryOrigin = boundary.localToGlobal(Offset.zero);
-  final composeTree = _extractWidgetTree(boundaryOrigin);
+  final composeTree = _extractWidgetTree(_captureOrigin());
   _lastFlatNodes = _flattenNodes(composeTree);
 
   final treeJson = <String, Object?>{
@@ -519,18 +713,21 @@ Future<Map<String, Object?>> _captureArtifacts({
 
   sw.stop();
   return {
-    'ok': true,
+    'ok': mount.failure == null,
+    'failure': mount.failure,
+    'message': mount.message,
+    'warnings': mount.warnings,
+    'settled': mount.settled,
     'width': widthPx,
     'height': heightPx,
     'renderMs': sw.elapsedMilliseconds,
     'image': imagePath,
     'tree': treePath,
-    'warnings': List<String>.from(_renderWarnings),
   };
 }
 
 List<Map<String, Object?>> _extractWidgetTree(Offset origin) {
-  final rootElement = _contentKey.currentContext as Element?;
+  final rootElement = _mount?.contentKey.currentContext as Element?;
   if (rootElement == null) return const [];
 
   final delegate = InspectorSerializationDelegate(
@@ -707,13 +904,9 @@ List<Map<String, Object?>> _flattenNodes(List<Map<String, Object?>> roots) {
 }
 
 Future<Map<String, Object?>> _handleTouch(Map<String, Object?> body) async {
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  if (imagePath == null || treePath == null) {
-    return {'ok': false, 'error': 'imagePath and treePath are required'};
-  }
+  final error = await _mountTarget(body, keepState: true);
+  if (error != null) return error;
 
-  _resetErrorTracking();
   double? logicalX;
   double? logicalY;
   Map<String, Object?>? aimed;
@@ -738,11 +931,13 @@ Future<Map<String, Object?>> _handleTouch(Map<String, Object?> body) async {
 
   final pointer = _nextPointerId++;
   final offset = Offset(logicalX, logicalY);
-  _binding.handlePointerEvent(PointerDownEvent(pointer: pointer, position: offset));
-  _binding.handlePointerEvent(PointerUpEvent(pointer: pointer, position: offset));
+  _mount!.zone.run(() {
+    _binding.handlePointerEvent(PointerDownEvent(pointer: pointer, position: offset));
+    _binding.handlePointerEvent(PointerUpEvent(pointer: pointer, position: offset));
+  });
 
-  await _pumpUntilSettled();
-  final capture = await _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  await _settle();
+  final capture = await _captureArtifacts(body);
   if (aimed != null) {
     capture['at'] = aimed;
   }
@@ -870,21 +1065,16 @@ Map<String, Object?>? _findUntilMatch(Offset origin, String until) {
 }
 
 Future<Map<String, Object?>> _handleScroll(Map<String, Object?> body) async {
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  if (imagePath == null || treePath == null) {
-    return {'ok': false, 'error': 'imagePath and treePath are required'};
-  }
+  final error = await _mountTarget(body, keepState: true);
+  if (error != null) return error;
 
-  _resetErrorTracking();
   final horizontal = body['horizontal'] == true;
   final scrollable = _findScrollable(horizontal: horizontal);
   if (scrollable == null) {
     return {'ok': false, 'error': 'No Scrollable widget found in preview'};
   }
 
-  final boundary = _repaintKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-  final origin = boundary?.localToGlobal(Offset.zero) ?? Offset.zero;
+  final origin = _captureOrigin();
 
   final position = scrollable.position;
   final screens = (body['screens'] as num?)?.toDouble() ?? 1.0;
@@ -904,8 +1094,8 @@ Future<Map<String, Object?>> _handleScroll(Map<String, Object?> body) async {
       final current = position.pixels;
       final next = (current + stepSize).clamp(position.minScrollExtent, position.maxScrollExtent);
       if ((next - current).abs() < 0.5) break;
-      position.jumpTo(next);
-      await _pumpUntilSettled();
+      _mount!.zone.run(() => position.jumpTo(next));
+      await _settle();
       _lastFlatNodes = _flattenNodes(_extractWidgetTree(origin));
       for (final it in _visibleTextItems(origin)) {
         final k = '\${it['text']}|\${it['at']}';
@@ -923,11 +1113,11 @@ Future<Map<String, Object?>> _handleScroll(Map<String, Object?> body) async {
       position.minScrollExtent,
       position.maxScrollExtent,
     );
-    position.jumpTo(target);
-    await _pumpUntilSettled();
+    _mount!.zone.run(() => position.jumpTo(target));
+    await _settle();
   }
 
-  final capture = await _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  final capture = await _captureArtifacts(body);
   final afterItems = _visibleTextItems(origin);
   final beforeSet = <String>{for (final it in beforeItems) '\${it['text']}|\${it['at']}'};
   final afterSet = <String>{for (final it in afterItems) '\${it['text']}|\${it['at']}'};
@@ -961,7 +1151,7 @@ ScrollableState? _findScrollable({bool horizontal = false}) {
     }
     el.visitChildElements(walk);
   }
-  final root = _contentKey.currentContext as Element?;
+  final root = _mount?.contentKey.currentContext as Element?;
   if (root != null) walk(root);
   if (candidates.isEmpty) return null;
 
@@ -984,29 +1174,27 @@ ScrollableState? _findScrollable({bool horizontal = false}) {
 }
 
 Future<Map<String, Object?>> _handleType(Map<String, Object?> body) async {
-  final imagePath = body['imagePath'] as String?;
-  final treePath = body['treePath'] as String?;
-  final text = body['text'] as String?;
-  if (imagePath == null || treePath == null || text == null) {
-    return {'ok': false, 'error': 'imagePath, treePath and text are required'};
-  }
+  final error = await _mountTarget(body, keepState: true);
+  if (error != null) return error;
 
-  _resetErrorTracking();
+  final text = body['text'] as String;
   final editable = _findEditableText();
   if (editable == null) {
     return {'ok': false, 'error': 'No EditableText field found in preview'};
   }
 
-  editable.widget.focusNode.requestFocus();
-  editable.userUpdateTextEditingValue(
-    TextEditingValue(
-      text: text,
-      selection: TextSelection.collapsed(offset: text.length),
-    ),
-    SelectionChangedCause.keyboard,
-  );
-  await _pumpUntilSettled();
-  return _captureArtifacts(imagePath: imagePath, treePath: treePath);
+  _mount!.zone.run(() {
+    editable.widget.focusNode.requestFocus();
+    editable.userUpdateTextEditingValue(
+      TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      ),
+      SelectionChangedCause.keyboard,
+    );
+  });
+  await _settle();
+  return _captureArtifacts(body);
 }
 
 EditableTextState? _findEditableText() {
@@ -1023,7 +1211,7 @@ EditableTextState? _findEditableText() {
     }
     el.visitChildElements(walk);
   }
-  final root = _contentKey.currentContext as Element?;
+  final root = _mount?.contentKey.currentContext as Element?;
   if (root != null) walk(root);
   return found;
 }

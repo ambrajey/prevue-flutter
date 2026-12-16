@@ -32,7 +32,9 @@ Flutter's existing preview/tooling options have major friction for rapid UI iter
 
 **Prevue for Flutter (`fprevue`)** brings the `kakao/prevue` workflow natively to Flutter:
 - **Zero-config target projects**: Uses the project's existing `.dart_tool/package_config.json` without editing `pubspec.yaml` or adding files to the target repository.
-- **Sub-second Hot Reload**: Keeps `frontend_server` (`--incremental --track-widget-creation`) and `flutter_tester` resident in memory. On save, incremental `.dill` reload + `performReassemble()` renders new PNGs in ~150–300 ms.
+- **Sub-second Hot Reload**: Keeps `frontend_server` (`--incremental --track-widget-creation`) and `flutter_tester` resident in memory. On save, an incremental `.dill` reload + `performReassemble()` draws the board again. A measured save-to-picture time is 0.4 s for a board of four small cards and 1.4 s for a full application screen.
+- **An honest result**: Each card tells whether the preview failed, what it warned about, and whether the picture is settled. See [Render result](#render-result).
+- **Project assets and fonts**: Images, SVG files, data files and fonts from the `pubspec.yaml` of the project and of its packages load without a `flutter build bundle`.
 - **Point at it (`file:line` selection)**: Uses `--track-widget-creation` (`_HasCreationLocation` / `InspectorSerializationDelegate`) + `RenderBox` bounds to map any clicked pixel in the browser directly to `@/abs/path/widget.dart#L42`.
 - **18 Real Devices & Insets**: Wraps previews in accurate `MediaQueryData` (`padding`, `viewPadding`, `displayFeatures` for foldables) using the measured profiles in `plugin/devices/`.
 - **Interactive Mode for Agents & Humans**: Tap by code line (`fprevue touch --at file.dart:42`), scroll (`fprevue scroll`), and type (`fprevue type "hello"`) deterministically inside `flutter_tester`.
@@ -64,7 +66,8 @@ Flutter's existing preview/tooling options have major friction for rapid UI iter
 |---|---|
 | `fprevue doctor [path]` | Check Flutter SDK artifacts (`flutter_tester`, `frontend_server`, `icudtl.dat`) and project `.dart_tool/package_config.json`. |
 | `fprevue show <file.dart> [--no-open]` | Start/reuse daemon, compile and render all previews in `<file.dart>`, and print the browser viewer URL + JSON result. |
-| `fprevue wait [<file.dart>]` | Wait for a file save + hot reload render cycle to finish and return rendered PNGs/errors. |
+| `fprevue wait <saved-file>...` | Return the result that includes the saved files. Renders them first if the file watcher has not. Pass an asset or a file outside `lib/` here too. |
+| `fprevue wait [--timeout <ms>]` | Return the last watcher result that nobody has read, or block until the next save in `lib/`. |
 | `fprevue status` | Show current daemon status, active tab, board cards, and focus state. |
 | `fprevue board` | Print the active board cards JSON. |
 | `fprevue card <index> [--force]` | Render or force-redraw a single card on the active board. |
@@ -82,6 +85,45 @@ Flutter's existing preview/tooling options have major friction for rapid UI iter
 
 ---
 
+## Render Result
+
+`show`, `wait`, `reload`, `card`, `touch`, `scroll` and `type` print one JSON object. Every card in it has these fields:
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true` if the picture shows the current code and the preview reported no error. |
+| `failure`, `message` | Why `ok` is `false`. The kinds are below. |
+| `warnings` | Problems that leave the picture usable: `[{kind, message}]`. |
+| `settled` | `false` if the picture was taken during an endless animation or before the asynchronous work ended. |
+| `stale` | `true` if the code changed after this picture. |
+| `image`, `tree` | The PNG and the widget tree. A failed card can have them too: the picture shows the failure. |
+
+The top-level `ok` is `true` only if every card is `ok`. The exit code is then `0`. A warning does not change the exit code.
+
+| `failure` | Cause |
+|---|---|
+| `COMPILE` | The Dart code does not compile. |
+| `EXCEPTION` | The preview, its layout or a gesture handler threw. |
+| `ASSET` | An asset is missing or the `pubspec.yaml` does not declare it. |
+| `PLATFORM_CHANNEL` | A `build` method needs a plugin that has no implementation here. |
+| `TIMEOUT` | The preview blocked the engine, or `wait` saw no save. |
+| `ENGINE_CRASH` | The engine stopped. The next render starts a new one. |
+| `NOT_FOUND`, `AMBIGUOUS` | No file, or more than one file, matches the target. |
+
+| Warning | Cause |
+|---|---|
+| `OVERFLOW` | A `RenderFlex` overflowed. |
+| `PLATFORM_CHANNEL` | Asynchronous code called a plugin that has no implementation here. |
+| `NETWORK` | A network image did not load. |
+
+### Limits
+
+- `settled` covers timers up to one second, platform messages, assets, images and `await` steps. It does not cover a slow network request: the picture then shows the loading state.
+- The engine is a desktop `flutter_tester`. It has no plugins, shaders from `pubspec.yaml` or asset transformers.
+- The watcher covers `lib/`. Use `wait <saved-file>` for other files.
+
+---
+
 ## AI Agent Skill
 
 An agent skill instruction file is included at [`plugin/skills/fprevue/SKILL.md`](plugin/skills/fprevue/SKILL.md) so AI assistants (Claude Code, Codex, Antigravity) can autonomously run `doctor` → `show` → `wait` → `selection` → `touch`/`scroll`/`type` loops.
@@ -95,21 +137,23 @@ dart pub get
 dart test
 ```
 
+The integration tests start a real `flutter_tester`, so they need a Flutter SDK. The first run resolves the packages of `fixtures/pearl_flutter`.
+
 See [ARCHITECTURE.md](ARCHITECTURE.md) for a deep dive into how `prevue-flutter` maps every layer of `kakao/prevue` onto Flutter's engine internals.
 
 ---
 
 ## Quick Start
 
-1. **Install or add `fprevue` to your `PATH`:**
+1. **Get the packages and add `fprevue` to your `PATH`:**
 
    ```sh
-   # Option A: Activate globally with Dart
-   dart pub global activate --source path .
-
-   # Option B: Add the bin/ directory directly to PATH
+   dart pub get
    export PATH="$PWD/bin:$PATH"
    ```
+
+   `dart pub global activate` does not work yet: the viewer and the device list do not load.
+   After an update of this repository, run `fprevue stop --all`. A running daemon keeps the old code.
 
 2. **Verify your Flutter SDK toolchain:**
 

@@ -62,7 +62,8 @@ fprevue — Headless Flutter Widget Previews for humans and AI agents
 Commands:
   fprevue doctor [<path>]                Verify Flutter SDK artifacts & project config
   fprevue show <file|symbol> [--no-open] Open/render previews in browser viewer
-  fprevue wait [--timeout <ms>]          Wait for next save hot-reload render
+  fprevue wait [<saved-file>...] [--timeout <ms>]
+                                         Render the saved files, or wait for a save
   fprevue status                         Show running daemon status
   fprevue board                          Show active board cards
   fprevue selection                      Show widget clicked in browser (@path#Lline)
@@ -166,6 +167,7 @@ Future<int> _cmdDaemon(List<String> args) async {
     toolchain: toolchain,
     project: project,
     workspaceDir: wsDir,
+    onEngineLog: (line) => stderr.writeln('[engine] $line'),
   );
   final state = DaemonState(
     project: project,
@@ -194,19 +196,20 @@ Future<int> _cmdDaemon(List<String> args) async {
   final libDir = Directory(p.join(project.rootPath, 'lib'));
   StreamSubscription<WatchEvent>? watchSub;
   Timer? debounce;
-  final pendingFiles = <String>{};
 
   if (libDir.existsSync()) {
     watchSub = DirectoryWatcher(libDir.path).events.listen((event) {
       if (!event.path.endsWith('.dart')) return;
-      pendingFiles.add(p.normalize(event.path));
       debounce?.cancel();
       debounce = Timer(const Duration(milliseconds: 90), () {
-        final files = pendingFiles.toList();
-        pendingFiles.clear();
-        unawaited(state.reloadFiles(files, by: 'watcher'));
+        unawaited(
+          state.syncDisk().catchError(
+            (Object e, StackTrace st) =>
+                stderr.writeln('[watcher] Reload failed: $e\n$st'),
+          ),
+        );
       });
-    });
+    }, onError: (Object e) => stderr.writeln('[watcher] $e'));
   }
 
   final idleTimer = Timer.periodic(const Duration(minutes: 1), (_) {
@@ -344,6 +347,7 @@ Future<int> _cmdWait(List<String> args) async {
   if (!await _isDaemonReachable(port)) return 3;
 
   final (code, res) = await _httpPost(port, '/wait', {
+    'files': parsed.rest.map(p.absolute).toList(),
     'timeoutMs': int.parse(parsed['timeout'] as String),
   });
   stdout.writeln(jsonEncode(res));

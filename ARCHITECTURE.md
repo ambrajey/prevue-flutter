@@ -40,16 +40,40 @@ flowchart LR
 
 To avoid modifying `pubspec.yaml` or adding boilerplate files to the user's Flutter repository:
 
-1. `BootstrapGenerator` generates a synthetic `main_preview.dart` inside `~/.fprevue/workspaces/<repo-hash>/`.
+1. `BootstrapGenerator` generates a synthetic `main_preview.dart` inside `~/.fprevue/projects/<repo-hash>/workspace/`.
 2. `main_preview.dart` imports the user's target Dart file via `file:///...` URI and registers factories for each discovered preview.
-3. `ResidentCompiler` compiles `main_preview.dart` using `--packages <target_repo>/.dart_tool/package_config.json`, so all of the project's dependencies (`flutter`, `provider`, `flutter_bloc`, theme packages, local assets) resolve natively.
+3. `ResidentCompiler` compiles `main_preview.dart` using `--packages <target_repo>/.dart_tool/package_config.json`, so all of the project's dependencies (`flutter`, `provider`, `flutter_bloc`, theme packages) resolve natively.
+   `AssetLayout` links the assets and the fonts that the pubspecs declare into `<workspace>/flutter_assets`, and `flutter_tester` gets that directory as `--flutter-assets-dir`. A changed asset restarts the engine, because the engine caches assets.
 4. `flutter_tester` runs the compiled `.dill` with `--vm-service-port=0 --disable-service-auth-codes --run-forever`, and **without** `--use-test-fonts` so CoreText/system fonts render naturally instead of `Ahem` blocks.
 5. Inside `flutter_tester`, the harness opens a loopback HTTP command port (`PREVUE_HARNESS_PORT:<port>`) handling:
-   - `POST /render` — mounts a preview inside `MediaQuery` + `Directionality` + `RepaintBoundary`, pumps frames via `WidgetsBinding.instance.handleBeginFrame` / `handleDrawFrame`, exports PNG + `.viewinfo.json`.
+   - `POST /render` — unmounts the previous preview, mounts the requested one inside `MediaQuery` + `Directionality` + `RepaintBoundary`, settles it, exports PNG + `.viewinfo.json`.
    - `POST /touch` — locates a widget by `<file>:<line>[#N]` or `(x, y)`, dispatches `PointerDownEvent` / `PointerUpEvent`, settles frames, re-exports PNG + tree.
    - `POST /scroll` — finds `ScrollableState` (by `--at` or tree search), drives scroll delta or `--until` target lookup, re-exports PNG + tree.
    - `POST /type` — injects text into the active `EditableTextState`, settles frames, re-exports PNG + tree.
-   - `POST /reassemble` — triggers `WidgetsBinding.instance.performReassemble()` after a VM Service `reloadSources` call.
+   - `POST /reassemble` — unmounts the preview and triggers `WidgetsBinding.instance.performReassemble()` after a VM Service `reloadSources` call.
+
+   A gesture names its preview. If another preview is mounted, the harness mounts the named one first and returns `remounted: true`.
+
+### Settling
+
+The harness drives the frames itself with `handleBeginFrame` / `handleDrawFrame`, on a clock that adds 16 ms per frame. Each preview runs in its own error zone, which records its work:
+
+- one-shot timers up to one second;
+- platform messages, asset loads included;
+- `await` and `then` steps, which are the only sign of a file read.
+
+A preview is settled when no frame is scheduled, no recorded work or image is pending, and 100 ms have passed since the last step. A preview without asynchronous work does not wait. After 3 s of work, or 60 frames of an animation without work, the harness takes the picture with `settled: false`.
+
+### Errors
+
+An error in the zone of a preview belongs to that preview, so a late error cannot stop the engine. `FlutterError.onError` and the zone give each error a kind: a warning leaves `ok: true`, a failure gives `ok: false`. The harness exports the picture in both cases, if the preview painted.
+
+### Daemon rules
+
+- **One operation at a time.** The engine holds one mounted preview, so `DaemonState` queues every operation that draws.
+- **The disk decides.** The daemon compares the modification time and the size of each file with the values at its last compile. The watcher only starts this comparison, so one save is drawn once, and `show` and `wait` never use old code.
+- **A failed compile loses nothing.** A changed file stays in the list until a reload succeeds. If the VM refuses a reload, the daemon compiles again and restarts the engine.
+- **An engine failure is a result.** A crash or a hang gives `ENGINE_CRASH` or `TIMEOUT`, and the next render starts a new engine.
 
 ---
 

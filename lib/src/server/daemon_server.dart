@@ -204,7 +204,7 @@ class DaemonServer {
           return true;
         case 'tab':
           final key = body['key'] as String?;
-          if (key != null) state.switchTab(key);
+          if (key != null) await state.switchTab(key);
           _sendJson(req, 200, const {'ok': true});
           return true;
         case 'close':
@@ -347,6 +347,7 @@ class DaemonServer {
         case '/wait':
           final timeoutMs = (body['timeoutMs'] as num?)?.toInt() ?? 30000;
           final res = await state.awaitRender(
+            files: _stringList(body['files']),
             timeout: Duration(milliseconds: timeoutMs),
           );
           _sendJson(req, res['ok'] == true ? 200 : 422, res);

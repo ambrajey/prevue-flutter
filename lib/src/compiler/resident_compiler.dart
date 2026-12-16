@@ -96,7 +96,8 @@ class ResidentCompiler {
 
   Future<void> reject() async {
     if (_process == null) return;
-    _resetParser();
+    // The answer to `reject` has no source list, so it ends at its first key.
+    _resetParser(state: _ParseState.collectDependencies);
     _process!.stdin.writeln('reject');
     try {
       await _pending!.future.timeout(const Duration(seconds: 5));
@@ -184,9 +185,9 @@ class ResidentCompiler {
     return _pending!.future;
   }
 
-  void _resetParser() {
+  void _resetParser({_ParseState state = _ParseState.collectDiagnostic}) {
     _boundaryKey = null;
-    _parseState = _ParseState.collectDiagnostic;
+    _parseState = state;
     _errorBuf.clear();
     _pendingTimer = Stopwatch()..start();
     _pending = Completer<CompileOutput>();
