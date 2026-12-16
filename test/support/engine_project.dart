@@ -76,6 +76,12 @@ class EngineProject {
   Future<void> write(String relativePath, String content) =>
       _write(root, relativePath, content);
 
+  Future<void> writeBytes(String relativePath, List<int> bytes) async {
+    final file = File(path(relativePath));
+    await file.parent.create(recursive: true);
+    await file.writeAsBytes(bytes, flush: true);
+  }
+
   Future<Json> show(String relativePath) => state.show(path(relativePath));
 
   Future<Json> save(Map<String, String> files) async {

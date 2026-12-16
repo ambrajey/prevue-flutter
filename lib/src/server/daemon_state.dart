@@ -55,14 +55,27 @@ class RenderCardOutcome {
     this.renderMs = 0,
     this.failure,
     this.message,
-  });
+    this.warnings = const [],
+    this.settled = true,
+    bool? hasImage,
+  }) : hasImage = hasImage ?? ok;
 
+  /// The picture shows the current code and the preview reported no error.
   final bool ok;
+
+  /// A failed preview can still have a picture that shows the failure.
+  final bool hasImage;
   final int widthPx;
   final int heightPx;
   final int renderMs;
   final String? failure;
   final String? message;
+
+  /// Problems that leave the picture usable, each with a `kind` and a `message`.
+  final List<Map<String, Object?>> warnings;
+
+  /// False when the picture was taken during an animation or unfinished work.
+  final bool settled;
 }
 
 /// Outcome of compiling/reloading changed Dart files.
@@ -89,6 +102,9 @@ class InteractionOutcome extends RenderCardOutcome {
     super.renderMs,
     super.failure,
     super.message,
+    super.warnings,
+    super.settled,
+    super.hasImage,
     this.needChoose = false,
     this.remounted = false,
     this.aim,
@@ -225,6 +241,8 @@ class CardRenderState {
     this.revision = 0,
     this.failure,
     this.message,
+    this.warnings = const [],
+    this.settled = true,
   });
 
   final int index;
@@ -241,6 +259,8 @@ class CardRenderState {
   int revision;
   String? failure;
   String? message;
+  List<Map<String, Object?>> warnings;
+  bool settled;
 
   String get previewId => definition.id;
   String get key => definition.key;
@@ -287,6 +307,8 @@ class CardRenderState {
         'ok': stale ? false : ok,
         'failure': failure,
         'message': message,
+        'warnings': warnings,
+        'settled': settled,
         'width': rendered ? widthPx : null,
         'height': rendered ? heightPx : null,
         'imageUrl': rendered ? imageUrl : null,
@@ -440,9 +462,10 @@ class DaemonState {
     await pruneOutArtifacts();
 
     final focusCard = cards[focusIndex];
+    final failedCard = cards.where((c) => c.ok != true).firstOrNull;
     final result = <String, Object?>{
       'ok': cards.every((c) => c.ok == true),
-      'warnings': const <Object?>[],
+      'warnings': _warningsOf(cards),
       'preview': focusCard.definition.toJson(index: focusCard.index),
       'image': focusCard.rendered ? imageFile(focusCard).path : null,
       'tree': focusCard.rendered ? treeFile(focusCard).path : null,
@@ -450,8 +473,8 @@ class DaemonState {
       'height': focusCard.heightPx,
       'renderMs': focusCard.renderMs ?? 0,
       'status': focusCard.ok == true ? 'SUCCESS' : 'FAILED',
-      'failure': focusCard.failure,
-      'message': focusCard.message,
+      'failure': failedCard?.failure,
+      'message': failedCard?.message,
       'by': by,
       'imageUrl': focusCard.rendered ? focusCard.imageUrl : null,
       'treeUrl': focusCard.rendered ? focusCard.treeUrl : null,
@@ -524,16 +547,20 @@ class DaemonState {
     final focusCard = cardsToRedraw.isNotEmpty && focusIndex < cardsToRedraw.length
         ? cardsToRedraw[focusIndex]
         : null;
+    final failedCard = cardsToRedraw.where((c) => c.ok != true).firstOrNull;
     final res = <String, Object?>{
-      'ok': cardsToRedraw.every((c) => c.ok == true),
+      'ok': failedCard == null,
+      'failure': failedCard?.failure,
+      'message': failedCard?.message,
+      'warnings': _warningsOf(cardsToRedraw),
       'file': activeFile,
       'gen': boardGen,
       'complete': true,
       'compile': {'ok': true, 'compileMs': reload.compileMs},
       if (focusCard != null) ...{
         'preview': focusCard.definition.toJson(index: focusCard.index),
-        'image': imageFile(focusCard).path,
-        'tree': treeFile(focusCard).path,
+        'image': focusCard.rendered ? imageFile(focusCard).path : null,
+        'tree': focusCard.rendered ? treeFile(focusCard).path : null,
         'imageUrl': focusCard.imageUrl,
         'treeUrl': focusCard.treeUrl,
         'width': focusCard.widthPx,
@@ -705,7 +732,9 @@ class DaemonState {
       x: x,
       y: y,
     );
-    if (outcome.ok) _applyOutcome(card, target, outcome);
+    if (outcome.ok || outcome.failure != null) {
+      _applyOutcome(card, target, outcome);
+    }
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
@@ -716,7 +745,7 @@ class DaemonState {
       if (outcome.message != null) 'error': outcome.message,
       if (outcome.aim != null) 'at': outcome.aim,
       'by': by,
-      'settled': outcome.ok,
+      'settled': outcome.settled,
       'remounted': outcome.remounted,
     };
   });
@@ -741,7 +770,9 @@ class DaemonState {
       at: at,
       until: until,
     );
-    if (outcome.ok) _applyOutcome(card, target, outcome);
+    if (outcome.ok || outcome.failure != null) {
+      _applyOutcome(card, target, outcome);
+    }
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
@@ -749,7 +780,7 @@ class DaemonState {
       'ok': outcome.ok,
       if (outcome.message != null) 'error': outcome.message,
       'by': by,
-      'settled': outcome.ok,
+      'settled': outcome.settled,
       'remounted': outcome.remounted,
     };
   });
@@ -768,14 +799,16 @@ class DaemonState {
       target,
       text: text,
     );
-    if (outcome.ok) _applyOutcome(card, target, outcome);
+    if (outcome.ok || outcome.failure != null) {
+      _applyOutcome(card, target, outcome);
+    }
     _emitState();
     return {
       ...card.toCliCardJson(outDir),
       'ok': outcome.ok,
       if (outcome.message != null) 'error': outcome.message,
       'by': by,
-      'settled': outcome.ok,
+      'settled': outcome.settled,
       'remounted': outcome.remounted,
     };
   });
@@ -1070,6 +1103,12 @@ class DaemonState {
     }
   }
 
+  List<Map<String, Object?>> _warningsOf(List<CardRenderState> cards) => [
+        for (final card in cards)
+          for (final warning in card.warnings)
+            {'index': card.index, 'previewId': card.previewId, ...warning},
+      ];
+
   List<Map<String, Object?>> _tabsCliJson() => [
         for (final tab in openTabs)
           {
@@ -1148,6 +1187,8 @@ class DaemonState {
           revision: prev?.revision ?? 0,
           failure: prev?.failure,
           message: prev?.message,
+          warnings: prev?.warnings ?? const [],
+          settled: prev?.settled ?? true,
         ),
       );
     }
@@ -1186,7 +1227,7 @@ class DaemonState {
     RenderCardOutcome outcome,
   ) {
     card.ok = outcome.ok;
-    card.rendered = outcome.ok;
+    card.rendered = outcome.hasImage;
     card.widthPx = outcome.widthPx;
     card.heightPx = outcome.heightPx;
     card.widthDp = target.widthDp;
@@ -1195,8 +1236,10 @@ class DaemonState {
     card.renderMs = outcome.renderMs;
     card.failure = outcome.failure;
     card.message = outcome.message;
+    card.warnings = outcome.warnings;
+    card.settled = outcome.settled;
     card.revision = _revisionSeq++;
-    if (outcome.ok && interactive && identical(card, _activeFocusCard())) {
+    if (outcome.hasImage && interactive && identical(card, _activeFocusCard())) {
       _publishFocusFrame(card);
     }
   }

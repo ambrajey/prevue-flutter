@@ -10,6 +10,7 @@ class BootstrapGenerator {
     required String projectRoot,
     required List<PreviewDefinition> previews,
     String? flutterRoot,
+    String assetsDir = '',
   }) {
     final normalizedRoot = p.normalize(projectRoot).replaceAll('\\', '/');
     final normalizedFlutterRoot =
@@ -58,6 +59,7 @@ import 'package:flutter/services.dart';
 $imports
 
 const String _kProjectRoot = '${_escapeDartString(normalizedRoot)}';
+const String _kAssetsDir = '${_escapeDartString(assetsDir)}';
 const String _kFlutterRoot = '${_escapeDartString(normalizedFlutterRoot)}';
 
 Map<String, Widget Function()> get _previewRegistry => <String, Widget Function()>{
@@ -67,6 +69,15 @@ $registry
 class _PrevueWidgetsBinding extends WidgetsFlutterBinding {
   Size targetLogicalSize = const Size(390, 844);
   double targetPixelRatio = 2.0;
+
+  // The harness pumps every frame itself, on its own clock. Engine frames would
+  // mix real time into the animations.
+  @override
+  void ensureFrameCallbacksRegistered() {}
+
+  @override
+  BinaryMessenger createBinaryMessenger() =>
+      _TrackingMessenger(super.createBinaryMessenger());
 
   @override
   ViewConfiguration createViewConfigurationFor(RenderView renderView) {
@@ -80,15 +91,163 @@ class _PrevueWidgetsBinding extends WidgetsFlutterBinding {
 
 late final _PrevueWidgetsBinding _binding;
 
+/// A one-shot timer up to this long belongs to the first picture. A longer one
+/// is a timeout or a poll.
+const Duration _kAwaitedTimer = Duration(seconds: 1);
+
+/// How long a preview must stay idle after its last asynchronous step.
+const Duration _kQuietTime = Duration(milliseconds: 100);
+const Duration _kSettleLimit = Duration(seconds: 3);
+
+/// An animation that runs for this many frames without other work is endless.
+const int _kAnimationFrames = 60;
+
 /// One mounted preview. The keys are its own: a shared key would move the widget
 /// state of one preview into the next.
 class _Mount {
   _Mount(this.target);
 
+  static const Object _zoneKey = #prevueMount;
+  static _Mount? get current => Zone.current[_zoneKey] as _Mount?;
+
   /// What was mounted and at which size.
   final String target;
   final GlobalKey repaintKey = GlobalKey();
   final GlobalKey contentKey = GlobalKey();
+
+  final List<Map<String, Object?>> warnings = <Map<String, Object?>>[];
+  String? failure;
+  String? message;
+  bool settled = true;
+
+  int _pendingWork = 0;
+  final Stopwatch _sinceWork = Stopwatch();
+
+  /// Preview code runs in this zone, so a late error or a pending timer counts
+  /// for the preview that started it.
+  late final Zone zone = Zone.current.fork(
+    zoneValues: {_zoneKey: this},
+    specification: ZoneSpecification(
+      handleUncaughtError: (_, __, ___, error, stack) {
+        _logAsyncError(error, stack);
+        report(error, uncaught: true);
+      },
+      createTimer: (_, parent, zone, duration, callback) =>
+          duration > _kAwaitedTimer
+          ? parent.createTimer(zone, duration, callback)
+          : _AwaitedTimer(this, (done) => parent.createTimer(zone, duration, done), callback),
+      // Every `await` and `then` passes here. It is the only sign of work that
+      // has no timer and no platform message, such as a file read.
+      registerUnaryCallback: <R, T>(_, parent, zone, callback) {
+        _touch();
+        return parent.registerUnaryCallback(zone, callback);
+      },
+      runUnary: <R, T>(_, parent, zone, callback, argument) {
+        _touch();
+        return parent.runUnary(zone, callback, argument);
+      },
+    ),
+  );
+
+  void _touch() => _sinceWork
+    ..reset()
+    ..start();
+
+  void beginWork() {
+    _pendingWork++;
+    _touch();
+  }
+
+  void endWork() {
+    _pendingWork--;
+    _touch();
+  }
+
+  bool get isWorking =>
+      _pendingWork > 0 ||
+      PaintingBinding.instance.imageCache.pendingImageCount > 0 ||
+      (_sinceWork.isRunning && _sinceWork.elapsed < _kQuietTime);
+
+  void startReport() {
+    warnings.clear();
+    failure = null;
+    message = null;
+  }
+
+  /// A warning leaves the picture usable. Anything else fails the preview.
+  void report(Object error, {bool uncaught = false}) {
+    final text = error.toString();
+    if (text.contains('overflowed by')) {
+      _warn('OVERFLOW', text);
+    } else if (text.contains('MissingPluginException')) {
+      uncaught ? _warn('PLATFORM_CHANNEL', text) : _fail('PLATFORM_CHANNEL', text);
+    } else if (error is NetworkImageLoadException || error is SocketException) {
+      _warn('NETWORK', text);
+    } else if (text.contains('Unable to load asset')) {
+      _fail('ASSET', text);
+    } else {
+      _fail('EXCEPTION', text);
+    }
+  }
+
+  void _warn(String kind, String text) => warnings.add({'kind': kind, 'message': text});
+
+  void _fail(String kind, String text) {
+    failure ??= kind;
+    message ??= text;
+  }
+}
+
+class _AwaitedTimer implements Timer {
+  _AwaitedTimer(this._mount, Timer Function(void Function()) start, void Function() callback) {
+    _mount.beginWork();
+    _inner = start(() {
+      _mount.endWork();
+      callback();
+    });
+  }
+
+  final _Mount _mount;
+  late final Timer _inner;
+
+  @override
+  void cancel() {
+    if (_inner.isActive) _mount.endWork();
+    _inner.cancel();
+  }
+
+  @override
+  bool get isActive => _inner.isActive;
+
+  @override
+  int get tick => _inner.tick;
+}
+
+/// Counts the platform messages, asset loads included, that wait for a reply.
+class _TrackingMessenger implements BinaryMessenger {
+  const _TrackingMessenger(this._inner);
+
+  final BinaryMessenger _inner;
+
+  @override
+  Future<ByteData?>? send(String channel, ByteData? message) {
+    final mount = _Mount.current;
+    final reply = _inner.send(channel, message);
+    if (mount == null || reply == null) return reply;
+    mount.beginWork();
+    return reply.whenComplete(mount.endWork);
+  }
+
+  @override
+  Future<void> handlePlatformMessage(
+    String channel,
+    ByteData? data,
+    ui.PlatformMessageResponseCallback? callback,
+  ) => _inner.handlePlatformMessage(channel, data, callback);
+
+  @override
+  void setMessageHandler(String channel, MessageHandler? handler) =>
+      _inner.setMessageHandler(channel, handler);
 }
 
 _Mount? _mount;
@@ -103,16 +262,6 @@ String _activeLookBar = 'aosp';
 int _frameClockMs = 0;
 int _nextPointerId = 1;
 List<Map<String, Object?>> _lastFlatNodes = <Map<String, Object?>>[];
-
-final List<String> _renderWarnings = <String>[];
-String? _fatalErrorKind;
-String? _fatalErrorMessage;
-
-void _resetErrorTracking() {
-  _renderWarnings.clear();
-  _fatalErrorKind = null;
-  _fatalErrorMessage = null;
-}
 
 void _logAsyncError(Object error, StackTrace stack) {
   stderr.writeln('[prevue-harness] Uncaught async error: \$error\\n\$stack');
@@ -130,26 +279,14 @@ Future<void> _serve() async {
     return true;
   };
   FlutterError.onError = (FlutterErrorDetails details) {
-    final msg = details.exceptionAsString();
-    stderr.writeln('[prevue-harness] FlutterError: \$msg');
-    if (details.exception is MissingPluginException ||
-        msg.contains('MissingPluginException')) {
-      _fatalErrorKind ??= 'PLATFORM_CHANNEL';
-      _fatalErrorMessage ??= msg;
-    } else if (msg.contains('overflowed by')) {
-      _renderWarnings.add(msg);
-    } else if (details.library == 'widgets library' ||
-        msg.contains('Exception')) {
-      _fatalErrorKind ??= 'EXCEPTION';
-      _fatalErrorMessage ??= msg;
-    } else {
-      _renderWarnings.add(msg);
-    }
+    stderr.writeln('[prevue-harness] \$details');
+    (_Mount.current ?? _mount)?.report(details.exception);
   };
+  EditableText.debugDeterministicCursor = true;
+  _writeAssetManifest();
   _binding = _PrevueWidgetsBinding();
   _binding.ensureSemantics();
   await _loadDefaultFonts();
-  await _loadProjectFonts();
 
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   stdout.writeln('PREVUE_HARNESS_PORT:\${server.port}');
@@ -189,60 +326,11 @@ Future<void> _loadDefaultFonts() async {
   await loadFamily('MaterialIcons', ['MaterialIcons-Regular.otf']);
 }
 
-Future<void> _loadProjectFonts() async {
-  if (_kProjectRoot.isEmpty) return;
-  final pubspec = File('\$_kProjectRoot/pubspec.yaml');
-  if (!pubspec.existsSync()) return;
-
-  final lines = pubspec.readAsLinesSync();
-  final familyAssets = <String, List<String>>{};
-  String? currentFamily;
-  var inFonts = false;
-
-  for (final raw in lines) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
-    final indent = raw.length - raw.trimLeft().length;
-    if (indent == 0 && trimmed != 'flutter:') {
-      inFonts = false;
-      currentFamily = null;
-      continue;
-    }
-    if (trimmed == 'fonts:') {
-      inFonts = true;
-      currentFamily = null;
-      continue;
-    }
-    if (!inFonts) continue;
-
-    final famMatch = RegExp(r'^-\\s*family:\\s*(.+)\$').firstMatch(trimmed);
-    if (famMatch != null) {
-      currentFamily = famMatch.group(1)!.replaceAll('"', '').replaceAll("'", '').trim();
-      familyAssets.putIfAbsent(currentFamily, () => <String>[]);
-      continue;
-    }
-    final assetMatch = RegExp(r'^-\\s*asset:\\s*(.+)\$').firstMatch(trimmed);
-    if (assetMatch != null && currentFamily != null) {
-      final asset = assetMatch.group(1)!.replaceAll('"', '').replaceAll("'", '').trim();
-      familyAssets[currentFamily]!.add(asset);
-    }
-  }
-
-  for (final entry in familyAssets.entries) {
-    final loader = FontLoader(entry.key);
-    var added = false;
-    for (final rel in entry.value) {
-      final file = File('\$_kProjectRoot/\$rel');
-      if (file.existsSync()) {
-        final bytes = await file.readAsBytes();
-        loader.addFont(Future<ByteData>.value(ByteData.sublistView(bytes)));
-        added = true;
-      }
-    }
-    if (added) {
-      await loader.load();
-    }
-  }
+void _writeAssetManifest() {
+  final json = File('\$_kAssetsDir/AssetManifest.json');
+  if (!json.existsSync()) return;
+  final encoded = const StandardMessageCodec().encodeMessage(jsonDecode(json.readAsStringSync()))!;
+  File('\$_kAssetsDir/AssetManifest.bin').writeAsBytesSync(Uint8List.sublistView(encoded));
 }
 
 Future<void> _handleRequest(HttpRequest request) async {
@@ -311,16 +399,7 @@ void _sendJson(HttpRequest request, int status, Map<String, Object?> data) {
 
 Future<Map<String, Object?>> _handleRender(Map<String, Object?> body) async {
   final error = await _mountTarget(body);
-  if (error != null) return error;
-  if (_fatalErrorKind != null) {
-    return {
-      'ok': false,
-      'failure': _fatalErrorKind,
-      'message': _fatalErrorMessage,
-      'warnings': List<String>.from(_renderWarnings),
-    };
-  }
-  return _captureArtifacts(body);
+  return error ?? await _captureArtifacts(body);
 }
 
 /// Mounts the preview that [body] describes and returns an error response if
@@ -339,14 +418,16 @@ Future<Map<String, Object?>?> _mountTarget(
     };
   }
 
-  _resetErrorTracking();
   final target = jsonEncode([
     for (final field in [
       'preview', 'widthDp', 'heightDp', 'pixelRatio', 'padding', 'showSystemUi', 'lookBar',
     ])
       body[field],
   ]);
-  if (keepState && _mount?.target == target) return null;
+  if (keepState && _mount?.target == target) {
+    _mount!.startReport();
+    return null;
+  }
 
   await _unmount();
   _activePreviewId = body['previewId'] as String?;
@@ -368,8 +449,8 @@ Future<Map<String, Object?>?> _mountTarget(
   _activeViewPadding = _activePadding;
 
   final mount = _mount = _Mount(target);
-  _mountActivePreview(mount, builder);
-  await _pumpUntilSettled();
+  mount.zone.run(() => _mountActivePreview(mount, builder));
+  await _settle();
   _lastFlatNodes = _flattenNodes(_extractWidgetTree(_captureOrigin()));
   return null;
 }
@@ -377,10 +458,15 @@ Future<Map<String, Object?>?> _mountTarget(
 /// Disposes the mounted preview before the next one starts, so that a late
 /// `dispose()` cannot touch what the next `initState()` has set up.
 Future<void> _unmount() async {
-  if (_mount == null) return;
+  final mount = _mount;
+  if (mount == null) return;
   _binding.attachRootWidget(_binding.wrapWithDefaultView(const SizedBox.shrink()));
-  await _pumpUntilSettled();
+  mount.zone.run(_pumpFrame);
+  await Future<void>.delayed(Duration.zero);
   _mount = null;
+  PaintingBinding.instance.imageCache
+    ..clear()
+    ..clearLiveImages();
 }
 
 RenderRepaintBoundary? _captureBoundary() =>
@@ -535,29 +621,70 @@ class _SystemChromePainter extends CustomPainter {
       oldDelegate.lookBar != lookBar || oldDelegate.padding != padding;
 }
 
-Future<void> _pumpUntilSettled({int minFrames = 2, int maxFrames = 60}) async {
-  for (var i = 0; i < maxFrames; i++) {
-    _frameClockMs += 16;
-    _binding.handleBeginFrame(Duration(milliseconds: _frameClockMs));
-    _binding.handleDrawFrame();
-    await Future<void>.delayed(Duration.zero);
-    if (i + 1 >= minFrames && !_binding.hasScheduledFrame) {
-      break;
+void _pumpFrame() {
+  _frameClockMs += 16;
+  _binding.handleBeginFrame(Duration(milliseconds: _frameClockMs));
+  _binding.handleDrawFrame();
+}
+
+/// Pumps frames until the preview has nothing left to do: no scheduled frame and
+/// no timer, asset or image on the way. Gives up on an endless animation.
+Future<void> _settle() async {
+  final mount = _mount!;
+  final clock = Stopwatch()..start();
+  var framesWithoutWork = 0;
+  for (var i = 0; ; i++) {
+    if (i < 2 || _binding.hasScheduledFrame) mount.zone.run(_pumpFrame);
+    final onlyWaits = mount.isWorking && !_binding.hasScheduledFrame;
+    await Future<void>.delayed(Duration(milliseconds: onlyWaits ? 2 : 0));
+
+    if (mount.isWorking) {
+      framesWithoutWork = 0;
+      if (clock.elapsed < _kSettleLimit) continue;
+      mount.settled = false;
+      return;
     }
+    mount.settled = !_binding.hasScheduledFrame;
+    if (i > 0 && mount.settled) return;
+    if (++framesWithoutWork >= _kAnimationFrames) return;
   }
 }
 
+/// A build error is reported once, but its red box stays in later pictures.
+void _reportErrorWidgets(_Mount mount) {
+  void visit(Element element) {
+    final widget = element.widget;
+    if (widget is ErrorWidget) mount._fail('EXCEPTION', widget.message);
+    element.visitChildren(visit);
+  }
+
+  mount.contentKey.currentContext?.visitChildElements(visit);
+}
+
 Future<Map<String, Object?>> _captureArtifacts(Map<String, Object?> body) async {
+  final mount = _mount!;
   final imagePath = body['imagePath'] as String;
   final treePath = body['treePath'] as String;
   final sw = Stopwatch()..start();
-  final boundary = _captureBoundary();
-  if (boundary == null) {
-    return {'ok': false, 'failure': 'EXCEPTION', 'message': 'RepaintBoundary not mounted'};
+  ui.Image? image;
+  for (var attempt = 0; attempt < 3; attempt++) {
+    final boundary = _captureBoundary();
+    if (boundary == null || boundary.debugNeedsPaint) {
+      return {
+        'ok': false,
+        'failure': mount.failure ?? 'EXCEPTION',
+        'message': mount.message ?? 'The preview did not paint',
+        'warnings': mount.warnings,
+      };
+    }
+    image?.dispose();
+    image = await boundary.toImage(pixelRatio: _activePixelRatio);
+    // Work that the harness cannot track, such as file reads, can end meanwhile.
+    if (!mount.settled || !_binding.hasScheduledFrame) break;
+    await _settle();
   }
-
-  final ui.Image image = await boundary.toImage(pixelRatio: _activePixelRatio);
-  final ByteData? byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+  _reportErrorWidgets(mount);
+  final ByteData? byteData = await image!.toByteData(format: ui.ImageByteFormat.png);
   final int widthPx = image.width;
   final int heightPx = image.height;
   image.dispose();
@@ -586,13 +713,16 @@ Future<Map<String, Object?>> _captureArtifacts(Map<String, Object?> body) async 
 
   sw.stop();
   return {
-    'ok': true,
+    'ok': mount.failure == null,
+    'failure': mount.failure,
+    'message': mount.message,
+    'warnings': mount.warnings,
+    'settled': mount.settled,
     'width': widthPx,
     'height': heightPx,
     'renderMs': sw.elapsedMilliseconds,
     'image': imagePath,
     'tree': treePath,
-    'warnings': List<String>.from(_renderWarnings),
   };
 }
 
@@ -801,10 +931,12 @@ Future<Map<String, Object?>> _handleTouch(Map<String, Object?> body) async {
 
   final pointer = _nextPointerId++;
   final offset = Offset(logicalX, logicalY);
-  _binding.handlePointerEvent(PointerDownEvent(pointer: pointer, position: offset));
-  _binding.handlePointerEvent(PointerUpEvent(pointer: pointer, position: offset));
+  _mount!.zone.run(() {
+    _binding.handlePointerEvent(PointerDownEvent(pointer: pointer, position: offset));
+    _binding.handlePointerEvent(PointerUpEvent(pointer: pointer, position: offset));
+  });
 
-  await _pumpUntilSettled();
+  await _settle();
   final capture = await _captureArtifacts(body);
   if (aimed != null) {
     capture['at'] = aimed;
@@ -962,8 +1094,8 @@ Future<Map<String, Object?>> _handleScroll(Map<String, Object?> body) async {
       final current = position.pixels;
       final next = (current + stepSize).clamp(position.minScrollExtent, position.maxScrollExtent);
       if ((next - current).abs() < 0.5) break;
-      position.jumpTo(next);
-      await _pumpUntilSettled();
+      _mount!.zone.run(() => position.jumpTo(next));
+      await _settle();
       _lastFlatNodes = _flattenNodes(_extractWidgetTree(origin));
       for (final it in _visibleTextItems(origin)) {
         final k = '\${it['text']}|\${it['at']}';
@@ -981,8 +1113,8 @@ Future<Map<String, Object?>> _handleScroll(Map<String, Object?> body) async {
       position.minScrollExtent,
       position.maxScrollExtent,
     );
-    position.jumpTo(target);
-    await _pumpUntilSettled();
+    _mount!.zone.run(() => position.jumpTo(target));
+    await _settle();
   }
 
   final capture = await _captureArtifacts(body);
@@ -1051,15 +1183,17 @@ Future<Map<String, Object?>> _handleType(Map<String, Object?> body) async {
     return {'ok': false, 'error': 'No EditableText field found in preview'};
   }
 
-  editable.widget.focusNode.requestFocus();
-  editable.userUpdateTextEditingValue(
-    TextEditingValue(
-      text: text,
-      selection: TextSelection.collapsed(offset: text.length),
-    ),
-    SelectionChangedCause.keyboard,
-  );
-  await _pumpUntilSettled();
+  _mount!.zone.run(() {
+    editable.widget.focusNode.requestFocus();
+    editable.userUpdateTextEditingValue(
+      TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      ),
+      SelectionChangedCause.keyboard,
+    );
+  });
+  await _settle();
   return _captureArtifacts(body);
 }
 

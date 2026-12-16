@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:vm_service/vm_service.dart';
 import 'package:vm_service/vm_service_io.dart';
 
+import '../compiler/asset_layout.dart';
 import '../compiler/bootstrap_generator.dart';
 import '../compiler/flutter_toolchain.dart';
 import '../compiler/resident_compiler.dart';
@@ -20,11 +21,13 @@ class HeadlessSession {
   HeadlessSession({
     required this.toolchain,
     required this.packageConfigPath,
+    required this.assetsDir,
     this.onLog,
   });
 
   final FlutterToolchain toolchain;
   final String packageConfigPath;
+  final String assetsDir;
   final void Function(String line)? onLog;
 
   Process? _process;
@@ -60,6 +63,7 @@ class HeadlessSession {
       '--disable-vm-service-publication',
       '--icu-data-file-path=${toolchain.icudtlDat}',
       '--packages=$packageConfigPath',
+      '--flutter-assets-dir=$assetsDir',
       dillPath,
     ];
 
@@ -228,6 +232,10 @@ class FlutterRenderBackend implements PreviewRenderBackend {
 
   ResidentCompiler? _compiler;
   HeadlessSession? _session;
+  late final _assets = AssetLayout(
+    project: project,
+    directory: Directory(p.join(workspaceDir.path, 'flutter_assets')),
+  );
 
   String get _bootstrapFilePath => p.join(workspaceDir.path, 'main_preview.dart');
   String get _outputDillPath => p.join(workspaceDir.path, 'main_preview.dill');
@@ -250,23 +258,25 @@ class FlutterRenderBackend implements PreviewRenderBackend {
       );
     }
 
-    final (status, res) = await _callHarness('/render', target.toJson());
-
-    if (status != 200 || res['ok'] != true) {
-      return RenderCardOutcome(
-        ok: false,
-        failure: (res['failure'] as String?) ?? 'EXCEPTION',
-        message: (res['message'] ?? res['error'])?.toString(),
-      );
-    }
-
+    final res = await _callHarness('/render', target.toJson());
     return RenderCardOutcome(
-      ok: true,
-      widthPx: (res['width'] as num).toInt(),
-      heightPx: (res['height'] as num).toInt(),
+      ok: res['ok'] == true,
+      hasImage: res['width'] != null,
+      widthPx: (res['width'] as num?)?.toInt() ?? 0,
+      heightPx: (res['height'] as num?)?.toInt() ?? 0,
       renderMs: (res['renderMs'] as num?)?.toInt() ?? 0,
+      failure: res['ok'] == true
+          ? null
+          : (res['failure'] as String?) ?? 'EXCEPTION',
+      message: (res['message'] ?? res['error'])?.toString(),
+      warnings: _warningsFrom(res),
+      settled: res['settled'] != false,
     );
   }
+
+  List<Map<String, Object?>> _warningsFrom(Map<String, Object?> res) =>
+      (res['warnings'] as List<Object?>? ?? const [])
+          .cast<Map<String, Object?>>();
 
   @override
   Future<ReloadOutcome> reloadFiles(
@@ -334,23 +344,24 @@ class FlutterRenderBackend implements PreviewRenderBackend {
         message: ensured.message,
       );
     }
-    final (status, res) = await _callHarness(path, {
-      ...target.toJson(),
-      ...gesture,
-    });
-    return _interactionFromResponse(status, res);
+    return _interactionFromResponse(
+      await _callHarness(path, {...target.toJson(), ...gesture}),
+    );
   }
 
   /// Calls the harness. A dead or hung engine becomes a failed response, and the
   /// next render starts a new engine.
-  Future<(int, Map<String, Object?>)> _callHarness(
+  Future<Map<String, Object?>> _callHarness(
     String path,
     Map<String, Object?> body,
   ) async {
     final session = _session;
     if (session == null) return _engineFailure('ENGINE_CRASH', 'No engine runs');
     try {
-      return await session.postJson(path, body).timeout(harnessTimeout);
+      final (_, res) = await session
+          .postJson(path, body)
+          .timeout(harnessTimeout);
+      return res;
     } on TimeoutException {
       await session.stop();
       return _engineFailure(
@@ -366,14 +377,11 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     }
   }
 
-  (int, Map<String, Object?>) _engineFailure(String failure, String message) =>
-      (500, {'ok': false, 'failure': failure, 'message': message});
+  Map<String, Object?> _engineFailure(String failure, String message) =>
+      {'ok': false, 'failure': failure, 'message': message};
 
-  InteractionOutcome _interactionFromResponse(
-    int status,
-    Map<String, Object?> res,
-  ) {
-    if (status == 409 && res['need'] == 'choose') {
+  InteractionOutcome _interactionFromResponse(Map<String, Object?> res) {
+    if (res['need'] == 'choose') {
       return InteractionOutcome(
         ok: false,
         needChoose: true,
@@ -381,7 +389,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
         matches: res['matches'] as List<Object?>?,
       );
     }
-    if (status != 200 || res['ok'] != true) {
+    if (res['width'] == null) {
       return InteractionOutcome(
         ok: false,
         failure: res['failure'] as String?,
@@ -400,7 +408,12 @@ class FlutterRenderBackend implements PreviewRenderBackend {
       if (res.containsKey(key)) extra[key] = res[key];
     }
     return InteractionOutcome(
-      ok: true,
+      ok: res['ok'] == true,
+      hasImage: true,
+      failure: res['failure'] as String?,
+      message: res['message'] as String?,
+      warnings: _warningsFrom(res),
+      settled: res['settled'] != false,
       widthPx: (res['width'] as num).toInt(),
       heightPx: (res['height'] as num).toInt(),
       renderMs: (res['renderMs'] as num?)?.toInt() ?? 0,
@@ -415,6 +428,8 @@ class FlutterRenderBackend implements PreviewRenderBackend {
   Future<_SyncResult> _ensureRegistered(String filePath) async {
     final file = p.normalize(filePath);
     final isNew = !_registeredByFile.containsKey(file);
+    final assetsChanged = _assets.refresh();
+    if (assetsChanged) await _session?.stop();
     if (isNew) {
       _registeredByFile[file] = _locator.locateInFile(file);
     } else if (_dirtyFiles.isEmpty && (_session?.isRunning ?? false)) {
@@ -441,6 +456,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     final session = _session ??= HeadlessSession(
       toolchain: toolchain,
       packageConfigPath: project.packageConfigPath,
+      assetsDir: _assets.directory.path,
       onLog: onEngineLog,
     );
 
@@ -493,6 +509,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
       projectRoot: project.rootPath,
       previews: _registeredByFile.values.expand((e) => e).toList(),
       flutterRoot: toolchain.flutterRoot,
+      assetsDir: _assets.directory.path,
     );
     if (source == _bootstrapSource) return;
     final file = File(_bootstrapFilePath);

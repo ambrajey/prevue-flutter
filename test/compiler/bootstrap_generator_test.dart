@@ -72,7 +72,6 @@ void main() {
       expect(source, contains("'/reassemble'"));
       expect(source, contains('performReassemble'));
       expect(source, contains('_SystemChromePainter'));
-      expect(source, contains('_loadProjectFonts'));
       expect(source, contains('PLATFORM_CHANNEL'));
       expect(source, contains('canScrollForward'));
       expect(source, contains('canScrollBackward'));
