@@ -166,6 +166,7 @@ Future<int> _cmdDaemon(List<String> args) async {
     toolchain: toolchain,
     project: project,
     workspaceDir: wsDir,
+    onEngineLog: (line) => stderr.writeln('[engine] $line'),
   );
   final state = DaemonState(
     project: project,
@@ -204,9 +205,15 @@ Future<int> _cmdDaemon(List<String> args) async {
       debounce = Timer(const Duration(milliseconds: 90), () {
         final files = pendingFiles.toList();
         pendingFiles.clear();
-        unawaited(state.reloadFiles(files, by: 'watcher'));
+        unawaited(
+          state.reloadFiles(files, by: 'watcher').then<void>(
+            (_) {},
+            onError: (Object e, StackTrace st) =>
+                stderr.writeln('[watcher] Reload failed: $e\n$st'),
+          ),
+        );
       });
-    });
+    }, onError: (Object e) => stderr.writeln('[watcher] $e'));
   }
 
   final idleTimer = Timer.periodic(const Duration(minutes: 1), (_) {

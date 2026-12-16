@@ -104,7 +104,21 @@ void _resetErrorTracking() {
   _fatalErrorMessage = null;
 }
 
-Future<void> main() async {
+void _logAsyncError(Object error, StackTrace stack) {
+  stderr.writeln('[prevue-harness] Uncaught async error: \$error\\n\$stack');
+}
+
+// `flutter_tester` exits on an error that nothing catches. The zone catches the
+// errors of preview code, the dispatcher catches the errors outside any zone.
+void main() {
+  runZonedGuarded(_serve, _logAsyncError);
+}
+
+Future<void> _serve() async {
+  ui.PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    _logAsyncError(error, stack);
+    return true;
+  };
   FlutterError.onError = (FlutterErrorDetails details) {
     final msg = details.exceptionAsString();
     stderr.writeln('[prevue-harness] FlutterError: \$msg');

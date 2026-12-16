@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max;
 
 import 'package:path/path.dart' as p;
 import 'package:vm_service/vm_service.dart';
@@ -20,18 +21,25 @@ class HeadlessSession {
   HeadlessSession({
     required this.toolchain,
     required this.packageConfigPath,
+    this.onLog,
   });
 
   final FlutterToolchain toolchain;
   final String packageConfigPath;
+  final void Function(String line)? onLog;
 
   Process? _process;
+  Future<void> _outputClosed = Future<void>.value();
   VmService? _vmService;
   int? _harnessPort;
   final HttpClient _http = HttpClient();
   final List<String> _recentLogs = [];
 
   bool get isRunning => _process != null && _harnessPort != null;
+
+  /// The last engine output, which names the error that stopped the engine.
+  String get logTail =>
+      _recentLogs.skip(max(0, _recentLogs.length - 20)).join('\n');
 
   /// Boots `flutter_tester` running [dillPath] and waits for both the VM Service
   /// URI and the embedded `PREVUE_HARNESS_PORT:<port>` announcement.
@@ -62,7 +70,9 @@ class HeadlessSession {
     final vmRegex = RegExp(r'listening on (http://[^\s]+)');
     final portRegex = RegExp(r'PREVUE_HARNESS_PORT:(\d+)');
 
+    _recentLogs.clear();
     void handleLine(String line) {
+      onLog?.call(line);
       _recentLogs.add(line);
       if (_recentLogs.length > 200) _recentLogs.removeAt(0);
 
@@ -76,27 +86,28 @@ class HeadlessSession {
       }
     }
 
-    proc.stdout
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen(handleLine);
-    proc.stderr
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen(handleLine);
+    _outputClosed = Future.wait([
+      for (final stream in [proc.stdout, proc.stderr])
+        stream
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .forEach(handleLine),
+    ]);
 
     unawaited(
       proc.exitCode.then((code) {
-        final msg =
-            'flutter_tester exited ($code): ${_recentLogs.take(20).join('\n')}';
+        final msg = 'flutter_tester exited ($code): $logTail';
         if (!harnessReady.isCompleted) {
           harnessReady.completeError(StateError(msg));
         }
         if (!vmServiceReady.isCompleted) {
           vmServiceReady.completeError(StateError(msg));
         }
-        _process = null;
-        _harnessPort = null;
+        // A restart can start the next process before this one reports its exit.
+        if (identical(_process, proc)) {
+          _process = null;
+          _harnessPort = null;
+        }
       }),
     );
 
@@ -178,12 +189,13 @@ class HeadlessSession {
   }
 
   Future<void> stop() async {
-    await _vmService?.dispose();
-    _vmService = null;
-    _harnessPort = null;
     final proc = _process;
     _process = null;
+    _harnessPort = null;
     proc?.kill(ProcessSignal.sigkill);
+    await _outputClosed;
+    await _vmService?.dispose();
+    _vmService = null;
   }
 
   Future<void> dispose() async {
@@ -199,12 +211,18 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     required this.toolchain,
     required this.project,
     required this.workspaceDir,
+    this.harnessTimeout = const Duration(seconds: 30),
+    this.onEngineLog,
     PreviewLocator? locator,
   }) : _locator = locator ?? PreviewLocator();
 
   final FlutterToolchain toolchain;
   final ProjectInfo project;
   final Directory workspaceDir;
+
+  /// How long one harness call can take before the engine counts as hung.
+  final Duration harnessTimeout;
+  final void Function(String line)? onEngineLog;
   final PreviewLocator _locator;
 
   ResidentCompiler? _compiler;
@@ -237,7 +255,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
       );
     }
 
-    final (status, res) = await _session!.postJson('/render', {
+    final (status, res) = await _callHarness('/render', {
       'previewId': preview.id,
       'imagePath': imagePath,
       'treePath': treePath,
@@ -338,7 +356,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     int? x,
     int? y,
   }) async {
-    final (status, res) = await _session!.postJson('/touch', {
+    final (status, res) = await _callHarness('/touch', {
       'previewId': previewId,
       'imagePath': imagePath,
       'treePath': treePath,
@@ -363,7 +381,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     String? at,
     String? until,
   }) async {
-    final (status, res) = await _session!.postJson('/scroll', {
+    final (status, res) = await _callHarness('/scroll', {
       'previewId': previewId,
       'imagePath': imagePath,
       'treePath': treePath,
@@ -386,7 +404,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     required double pixelRatio,
     required String text,
   }) async {
-    final (status, res) = await _session!.postJson('/type', {
+    final (status, res) = await _callHarness('/type', {
       'previewId': previewId,
       'imagePath': imagePath,
       'treePath': treePath,
@@ -394,6 +412,34 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     });
     return _interactionFromResponse(status, res);
   }
+
+  /// Calls the harness. A dead or hung engine becomes a failed response, and the
+  /// next render starts a new engine.
+  Future<(int, Map<String, Object?>)> _callHarness(
+    String path,
+    Map<String, Object?> body,
+  ) async {
+    final session = _session;
+    if (session == null) return _engineFailure('ENGINE_CRASH', 'No engine runs');
+    try {
+      return await session.postJson(path, body).timeout(harnessTimeout);
+    } on TimeoutException {
+      await session.stop();
+      return _engineFailure(
+        'TIMEOUT',
+        'The preview gave no answer in ${harnessTimeout.inSeconds} s. '
+            'Look for an endless loop in build().',
+      );
+    } on IOException catch (e) {
+      await session.stop();
+      return _engineFailure('ENGINE_CRASH', '$e\n${session.logTail}');
+    } on StateError catch (e) {
+      return _engineFailure('ENGINE_CRASH', '${e.message}\n${session.logTail}');
+    }
+  }
+
+  (int, Map<String, Object?>) _engineFailure(String failure, String message) =>
+      (500, {'ok': false, 'failure': failure, 'message': message});
 
   InteractionOutcome _interactionFromResponse(
     int status,
@@ -489,8 +535,18 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     _session ??= HeadlessSession(
       toolchain: toolchain,
       packageConfigPath: project.packageConfigPath,
+      onLog: onEngineLog,
     );
-    await _session!.start(compileOut.dillPath!);
+    try {
+      await _session!.start(compileOut.dillPath!);
+    } catch (e) {
+      await _session!.stop();
+      return (
+        ok: false,
+        compileMs: compileOut.compileMs,
+        message: 'flutter_tester did not start: $e',
+      );
+    }
     return (ok: true, compileMs: compileOut.compileMs, message: null);
   }
 

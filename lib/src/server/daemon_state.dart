@@ -347,6 +347,21 @@ class DaemonState {
   final _frameController = StreamController<List<int>>.broadcast();
   final _waiters = <Completer<Map<String, Object?>>>[];
 
+  Future<void> _lastOperation = Future<void>.value();
+
+  /// Runs [operation] after every earlier one ends. The engine holds one mounted
+  /// preview, so overlapping operations would draw into each other's files.
+  /// Not reentrant: an operation must not start another one.
+  Future<T> _exclusive<T>(Future<T> Function() operation) {
+    final result = _lastOperation.then((_) => operation()).whenComplete(() {
+      if (!busy) return;
+      busy = false;
+      _emitState();
+    });
+    _lastOperation = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   Stream<Map<String, Object?>> get events => _eventsController.stream;
   Stream<List<int>> get frameStream => _frameController.stream;
 
@@ -359,7 +374,7 @@ class DaemonState {
     String target, {
     int? indexArg,
     String by = 'cli',
-  }) async {
+  }) => _exclusive(() async {
     final resolvedFile = _resolveTargetFile(target);
     if (resolvedFile == null) {
       return {
@@ -433,13 +448,13 @@ class DaemonState {
     lastResult = result;
     _emitState();
     return result;
-  }
+  });
 
   /// Handles file save hot-reload for [files] and wakes any pending `wait` callers.
   Future<Map<String, Object?>> reloadFiles(
     List<String> files, {
     String by = 'watcher',
-  }) async {
+  }) => _exclusive(() async {
     if (files.isEmpty) {
       return {'ok': true, 'unchanged': true, 'files': const <String>[]};
     }
@@ -515,7 +530,7 @@ class DaemonState {
     _completeWaiters(res);
     _emitState();
     return res;
-  }
+  });
 
   /// Waits for the next reload/render cycle (or returns immediately if already
   /// recently settled within `wait` semantics when requested).
@@ -546,7 +561,7 @@ class DaemonState {
     int indexArg, {
     bool force = false,
     String by = 'viewer',
-  }) async {
+  }) => _exclusive(() async {
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards == null || indexArg < 0 || indexArg >= cards.length) {
       return {'ok': false, 'error': 'Card index $indexArg out of range'};
@@ -564,7 +579,7 @@ class DaemonState {
       'ok': card.ok == true,
       'by': by,
     };
-  }
+  });
 
   /// Enters or exits interactive focus mode on card [indexArg].
   Future<Map<String, Object?>> setFocus({
@@ -577,7 +592,7 @@ class DaemonState {
     String? orientation,
     String? systemUi,
     String by = 'viewer',
-  }) async {
+  }) => _exclusive(() async {
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards == null || indexArg < 0 || indexArg >= cards.length) {
       return {'ok': false, 'error': 'Card index $indexArg out of range'};
@@ -623,17 +638,17 @@ class DaemonState {
       'interactive': true,
       'by': by,
     };
-  }
+  });
 
   /// Updates system UI chrome display mode for the focused card (`POST /viewer/systemUi`).
-  Future<void> setSystemUi(String choice) async {
+  Future<void> setSystemUi(String choice) => _exclusive(() async {
     systemUiChoice = choice;
     final cards = activeFile != null ? _cardsByFile[activeFile] : null;
     if (cards != null && focusIndex < cards.length) {
       await _renderCard(cards[focusIndex], sizeOverride: focusSize);
     }
     _emitState();
-  }
+  });
 
   /// Resizes the currently focused preview without changing focus state.
   Future<Map<String, Object?>> resize({
@@ -642,7 +657,7 @@ class DaemonState {
     bool folded = false,
     bool landscape = false,
     String? orientation,
-  }) async {
+  }) => _exclusive(() async {
     focusSize = _parseScreenSize(
       size: size,
       device: device,
@@ -656,7 +671,7 @@ class DaemonState {
     }
     _emitState();
     return {'ok': true};
-  }
+  });
 
   /// Dispatches a touch event to the active focused card.
   Future<Map<String, Object?>> touch({
@@ -664,7 +679,7 @@ class DaemonState {
     int? x,
     int? y,
     String by = 'viewer',
-  }) async {
+  }) => _exclusive(() async {
     final card = _activeFocusCard();
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
@@ -695,7 +710,7 @@ class DaemonState {
       'by': by,
       'settled': outcome.ok,
     };
-  }
+  });
 
   /// Dispatches a scroll action to the active focused card.
   Future<Map<String, Object?>> scroll({
@@ -704,7 +719,7 @@ class DaemonState {
     String? at,
     String? until,
     String by = 'cli',
-  }) async {
+  }) => _exclusive(() async {
     final card = _activeFocusCard();
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
@@ -733,13 +748,13 @@ class DaemonState {
       'by': by,
       'settled': outcome.ok,
     };
-  }
+  });
 
   /// Types [text] into the focused `EditableText` inside the active card.
   Future<Map<String, Object?>> type({
     required String text,
     String by = 'cli',
-  }) async {
+  }) => _exclusive(() async {
     final card = _activeFocusCard();
     if (card == null) {
       return {'ok': false, 'error': 'No active preview card'};
@@ -764,7 +779,7 @@ class DaemonState {
       'by': by,
       'settled': outcome.ok,
     };
-  }
+  });
 
   /// Records a pointed widget click from the browser or CLI (`POST /viewer/point`).
   Map<String, Object?> point({
@@ -855,7 +870,7 @@ class DaemonState {
   }
 
   /// Returns rendered front thumbnails for gallery cards (`GET /gallery/card`).
-  Future<Map<String, Object?>?> galleryCard(String filePath) async {
+  Future<Map<String, Object?>?> galleryCard(String filePath) => _exclusive(() async {
     final normalized = p.normalize(filePath);
     final entry = index.entries
         .where((e) => p.normalize(e.path) == normalized)
@@ -871,7 +886,7 @@ class DaemonState {
       }
     }
     return _galleryShotsJson(cards);
-  }
+  });
 
   Map<String, Object?> toViewerStateJson() {
     final repoLeaf = p.basename(project.rootPath);
