@@ -341,6 +341,7 @@ class DaemonState {
         _syncCardsForFile(entry.path, entry.previews);
       }
     }
+    _takeChangedFiles();
   }
 
   final ProjectInfo project;
@@ -376,6 +377,12 @@ class DaemonState {
   final _eventsController = StreamController<Map<String, Object?>>.broadcast();
   final _frameController = StreamController<List<int>>.broadcast();
   final _waiters = <Completer<Map<String, Object?>>>[];
+
+  /// A watcher result that no `wait` has returned yet.
+  Map<String, Object?>? _undelivered;
+
+  /// The state of each file when its last compile started.
+  final _stamps = <String, String>{};
 
   Future<void> _lastOperation = Future<void>.value();
 
@@ -433,6 +440,10 @@ class DaemonState {
       };
     }
 
+    final changed = _takeChangedFiles();
+    _stamps[resolvedFile] = _stampOf(resolvedFile);
+    if (changed.isNotEmpty) await _compile(changed);
+
     _syncCardsForFile(resolvedFile, discovered);
     final openedNew = !openTabs.contains(resolvedFile);
     if (openedNew) {
@@ -487,6 +498,8 @@ class DaemonState {
       ],
     };
     lastResult = result;
+    _undelivered = null;
+    if (changed.isNotEmpty) _completeWaiters(result);
     _emitState();
     return result;
   });
@@ -494,15 +507,61 @@ class DaemonState {
   /// Handles file save hot-reload for [files] and wakes any pending `wait` callers.
   Future<Map<String, Object?>> reloadFiles(
     List<String> files, {
-    String by = 'watcher',
+    String by = 'cli',
   }) => _exclusive(() async {
     if (files.isEmpty) {
       return {'ok': true, 'unchanged': true, 'files': const <String>[]};
     }
+    final saved = {for (final file in files) p.normalize(file)};
+    for (final file in saved) {
+      _stamps[file] = _stampOf(file);
+    }
+    _undelivered = null;
+    return _reload({...saved, ..._takeChangedFiles()}, by: by);
+  });
 
+  /// Renders the files that changed on the disk. Does nothing if an operation
+  /// has already rendered them.
+  Future<void> syncDisk() => _exclusive(() async {
+    final changed = _takeChangedFiles();
+    if (changed.isEmpty) return;
+    final somebodyWaits = _waiters.isNotEmpty;
+    final result = await _reload(changed, by: 'watcher');
+    _undelivered = somebodyWaits ? null : result;
+  });
+
+  /// Returns the Dart files that changed since their last compile, and [saved]
+  /// files that were never compiled. The caller must compile them.
+  Set<String> _takeChangedFiles({Iterable<String> saved = const []}) {
+    final lib = Directory(p.join(project.rootPath, 'lib'));
+    final files = {
+      if (lib.existsSync())
+        for (final entity in lib.listSync(recursive: true))
+          if (entity is File && entity.path.endsWith('.dart'))
+            p.normalize(entity.path),
+      ..._stamps.keys,
+      ...saved,
+    };
+    final changed = <String>{};
+    for (final file in files) {
+      final stamp = _stampOf(file);
+      if (_stamps[file] == stamp) continue;
+      _stamps[file] = stamp;
+      changed.add(file);
+    }
+    return changed;
+  }
+
+  static String _stampOf(String file) {
+    final stat = File(file).statSync();
+    return '${stat.type}:${stat.modified.microsecondsSinceEpoch}:${stat.size}';
+  }
+
+  /// Compiles [files] and marks the pictures that they can affect.
+  Future<ReloadOutcome> _compile(Set<String> files) async {
     final previewsByFile = {
-      for (final file in files.map(p.normalize))
-        file: _locator.locateInFile(file),
+      for (final file in files)
+        if (file.endsWith('.dart')) file: _locator.locateInFile(file),
     };
     for (final MapEntry(key: file, value: previews) in previewsByFile.entries) {
       if (previews.isNotEmpty) _syncCardsForFile(file, previews);
@@ -514,10 +573,20 @@ class DaemonState {
     busy = true;
     _emitState();
 
-    final reload = await backend.reloadFiles(previewsByFile);
+    final reload = previewsByFile.isEmpty
+        ? const ReloadOutcome(ok: true)
+        : await backend.reloadFiles(previewsByFile);
     for (final card in _cardsByFile.values.expand((cards) => cards)) {
       card.stale = card.rendered;
     }
+    return reload;
+  }
+
+  Future<Map<String, Object?>> _reload(
+    Set<String> files, {
+    required String by,
+  }) async {
+    final reload = await _compile(files);
     if (!reload.ok) {
       busy = false;
       lastError = reload.message ?? 'Compilation failed';
@@ -574,16 +643,41 @@ class DaemonState {
     _completeWaiters(res);
     _emitState();
     return res;
-  });
+  }
 
-  /// Waits for the next reload/render cycle (or returns immediately if already
-  /// recently settled within `wait` semantics when requested).
+  /// Returns the result that includes the saved [files]. Without files, returns
+  /// the result that no `wait` has returned yet, or waits for the next save.
   Future<Map<String, Object?>> awaitRender({
+    List<String> files = const [],
     Duration timeout = const Duration(seconds: 30),
   }) async {
     final sw = Stopwatch()..start();
     final completer = Completer<Map<String, Object?>>();
-    _waiters.add(completer);
+    final ready = await _exclusive(() async {
+      final saved = files.map(p.normalize).toSet();
+      final missing = saved.where(
+        (file) => !_stamps.containsKey(file) && !File(file).existsSync(),
+      );
+      if (missing.isNotEmpty) {
+        return <String, Object?>{
+          'ok': false,
+          'failure': 'NOT_FOUND',
+          'message': 'No such file: ${missing.join(', ')}',
+        };
+      }
+      final changed = _takeChangedFiles(saved: saved);
+      final result = changed.isNotEmpty
+          ? await _reload(changed, by: 'cli')
+          : _undelivered;
+      _undelivered = null;
+      if (result != null) return result;
+      if (saved.isNotEmpty) return {...?lastResult, 'unchanged': true};
+      _waiters.add(completer);
+      return null;
+    });
+    if (ready != null) {
+      return {...ready, 'waitedMs': sw.elapsedMilliseconds, 'tab': activeFile};
+    }
     try {
       final res = await completer.future.timeout(timeout);
       return {...res, 'waitedMs': sw.elapsedMilliseconds, 'tab': activeFile};
@@ -592,7 +686,7 @@ class DaemonState {
       return {
         'ok': false,
         'failure': 'TIMEOUT',
-        'message': 'Timed out waiting for save/render after ${timeout.inSeconds}s',
+        'message': 'No file was saved in ${timeout.inMilliseconds} ms',
         'waitedMs': sw.elapsedMilliseconds,
         'stale': const <String, Object?>{},
         'board': toCliBoardJson(),

@@ -347,6 +347,7 @@ class DaemonServer {
         case '/wait':
           final timeoutMs = (body['timeoutMs'] as num?)?.toInt() ?? 30000;
           final res = await state.awaitRender(
+            files: _stringList(body['files']),
             timeout: Duration(milliseconds: timeoutMs),
           );
           _sendJson(req, res['ok'] == true ? 200 : 422, res);
