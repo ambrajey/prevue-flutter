@@ -32,6 +32,8 @@ Widget throwingPreview() => Loader(() async => throw StateError('load failed'));
 Widget pluginPreview() =>
     Loader(() async => await const MethodChannel('demo').invokeMethod<String>('get') ?? '');
 
+Widget networkPreview() => Image.network('http://127.0.0.1:1/absent.png');
+
 Widget delayedPreview() => const Loader(loadSlowly);
 
 Future<String> readFiles() async {
@@ -225,6 +227,12 @@ void main() {
       final card = cardNamed(result, 'delayedPreview');
       expect(textsOf(card), ['DONE']);
       expect(card['settled'], isTrue);
+    });
+
+    test('warns about a network image that does not load', () {
+      final card = cardNamed(result, 'networkPreview');
+      expect(card['ok'], isTrue, reason: '$card');
+      expect(warningsOf(card).single['kind'], 'NETWORK');
     });
 
     // The first preview of an engine: Flutter builds it outside of a frame.
