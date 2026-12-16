@@ -83,6 +83,15 @@ void main() {
     expect(cards[0]['failure'], 'ENGINE_CRASH');
     expect(cards[1]['ok'], isTrue, reason: '${cards[1]}');
     expect(textsOf(cards[1]), ['survivor']);
+
+    final fixed = await project.save({
+      'lib/exit_previews.dart': _exit.replaceFirst(
+        'exit(7);',
+        "return const Text('fixed');",
+      ),
+    });
+    expect(fixed['ok'], isTrue, reason: '$fixed');
+    expect(textsOf(cardsOf(fixed)[0]), ['fixed']);
   });
 
   test('an endless build fails in time and frees the engine', () async {

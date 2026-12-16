@@ -83,10 +83,10 @@ abstract class PreviewRenderBackend {
     String lookBar = 'aosp',
   });
 
-  Future<ReloadOutcome> reloadFile({
-    required String filePath,
-    required List<PreviewDefinition> previews,
-  });
+  /// Loads the changed files, each with the previews that it declares now.
+  Future<ReloadOutcome> reloadFiles(
+    Map<String, List<PreviewDefinition>> previewsByFile,
+  );
 
   Future<InteractionOutcome> touch({
     required String previewId,
@@ -276,7 +276,7 @@ class CardRenderState {
         'paramIndex': 0,
         'paramCount': 1,
         'paramLabel': null,
-        'ok': ok,
+        'ok': stale ? false : ok,
         'failure': failure,
         'message': message,
         'width': rendered ? widthPx : null,
@@ -459,10 +459,12 @@ class DaemonState {
       return {'ok': true, 'unchanged': true, 'files': const <String>[]};
     }
 
-    final targetFile = p.normalize(files.first);
-    final previews = _locator.locateInFile(targetFile);
-    if (previews.isNotEmpty) {
-      _syncCardsForFile(targetFile, previews);
+    final previewsByFile = {
+      for (final file in files.map(p.normalize))
+        file: _locator.locateInFile(file),
+    };
+    for (final MapEntry(key: file, value: previews) in previewsByFile.entries) {
+      if (previews.isNotEmpty) _syncCardsForFile(file, previews);
     }
     index = await _scanner.scan(project);
     _emitUiEvent({'kind': 'previewFiles'});
@@ -471,10 +473,10 @@ class DaemonState {
     busy = true;
     _emitState();
 
-    final reload = await backend.reloadFile(
-      filePath: targetFile,
-      previews: previews,
-    );
+    final reload = await backend.reloadFiles(previewsByFile);
+    for (final card in _cardsByFile.values.expand((cards) => cards)) {
+      card.stale = card.rendered;
+    }
     if (!reload.ok) {
       busy = false;
       lastError = reload.message ?? 'Compilation failed';
@@ -840,15 +842,18 @@ class DaemonState {
     _emitState();
   }
 
-  void switchTab(String key) {
-    if (openTabs.contains(key)) {
-      activeFile = key;
-      interactive = false;
-      focusSize = null;
-      focusIndex = 0;
-      _emitState();
+  Future<void> switchTab(String key) => _exclusive(() async {
+    if (!openTabs.contains(key)) return;
+    activeFile = key;
+    interactive = false;
+    focusSize = null;
+    focusIndex = 0;
+    _emitState();
+    for (final card in _cardsByFile[key] ?? const <CardRenderState>[]) {
+      if (card.stale) await _renderCard(card);
     }
-  }
+    _emitState();
+  });
 
   Map<String, Object?> closeTab(String target, {String by = 'http'}) {
     final resolved = _resolveTargetFile(target) ?? target;
@@ -881,7 +886,7 @@ class DaemonState {
     final cards = _cardsByFile[entry.path]!;
     final frontCount = cards.length < 3 ? cards.length : 3;
     for (var i = 0; i < frontCount; i++) {
-      if (!cards[i].rendered) {
+      if (!cards[i].rendered || cards[i].stale) {
         await _renderCard(cards[i], sizeOverride: null);
       }
     }
@@ -1000,6 +1005,7 @@ class DaemonState {
         'board': toCliBoardJson(),
         'size': focusSize?.toSizeJson(),
         'deviceInsets': focusSize?.toDeviceInsetsJson(),
+        'error': lastError,
       };
 
   Map<String, Object?>? toCliBoardJson() {

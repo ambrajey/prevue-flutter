@@ -204,6 +204,8 @@ class HeadlessSession {
   }
 }
 
+typedef _SyncResult = ({bool ok, int compileMs, String? message});
+
 /// Real `PreviewRenderBackend` powered by `ResidentCompiler` (`frontend_server`)
 /// and `HeadlessSession` (`flutter_tester`).
 class FlutterRenderBackend implements PreviewRenderBackend {
@@ -232,7 +234,11 @@ class FlutterRenderBackend implements PreviewRenderBackend {
   String get _outputDillPath => p.join(workspaceDir.path, 'main_preview.dill');
 
   final Map<String, List<PreviewDefinition>> _registeredByFile = {};
-  List<PreviewDefinition> _lastAllPreviews = [];
+  String? _bootstrapSource;
+
+  /// Changed files that the running engine does not have. They stay here until a
+  /// reload succeeds, because `frontend_server` forgets them after a rejection.
+  final Set<String> _dirtyFiles = {};
 
   @override
   Future<RenderCardOutcome> renderPreview({
@@ -246,7 +252,7 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     bool showSystemUi = false,
     String lookBar = 'aosp',
   }) async {
-    final ensured = await _ensureCompiledAndRunning(preview.filePath);
+    final ensured = await _ensureRegistered(preview.filePath);
     if (!ensured.ok) {
       return RenderCardOutcome(
         ok: false,
@@ -284,63 +290,26 @@ class FlutterRenderBackend implements PreviewRenderBackend {
   }
 
   @override
-  Future<ReloadOutcome> reloadFile({
-    required String filePath,
-    required List<PreviewDefinition> previews,
-  }) async {
-    final normalized = p.normalize(filePath);
-    final prevIds = (_registeredByFile[normalized] ?? const <PreviewDefinition>[])
-        .map((e) => '${e.id}:${e.symbolName}')
-        .toList();
-    final newIds = previews.map((e) => '${e.id}:${e.symbolName}').toList();
-    final registryChanged = prevIds.join(',') != newIds.join(',');
-
-    if (previews.isNotEmpty) {
-      _registeredByFile[normalized] = previews;
+  Future<ReloadOutcome> reloadFiles(
+    Map<String, List<PreviewDefinition>> previewsByFile,
+  ) async {
+    for (final MapEntry(key: path, value: previews) in previewsByFile.entries) {
+      final file = p.normalize(path);
+      _dirtyFiles.add(file);
+      if (!_registeredByFile.containsKey(file)) continue;
+      if (previews.isEmpty) {
+        _registeredByFile.remove(file);
+      } else {
+        _registeredByFile[file] = previews;
+      }
     }
-
-    final compiler = _compiler;
-    final session = _session;
-    if (compiler == null || session == null || !session.isRunning) {
-      final boot = await _ensureCompiledAndRunning(normalized);
-      return ReloadOutcome(
-        ok: boot.ok,
-        compileMs: boot.compileMs,
-        failure: boot.ok ? null : 'COMPILE',
-        message: boot.message,
-      );
-    }
-
-    final invalidated = <String>[..._invalidatedUrisFor(normalized)];
-    if (registryChanged || !_registeredByFile.containsKey(normalized)) {
-      await _writeBootstrap();
-      invalidated.add(_bootstrapFilePath);
-    }
-
-    final compileOut = await compiler.recompile(
-      mainDartPath: _bootstrapFilePath,
-      invalidatedFiles: invalidated,
+    final synced = await _syncEngine();
+    return ReloadOutcome(
+      ok: synced.ok,
+      compileMs: synced.compileMs,
+      failure: synced.ok ? null : 'COMPILE',
+      message: synced.message,
     );
-    if (!compileOut.ok || compileOut.dillPath == null) {
-      return ReloadOutcome(
-        ok: false,
-        compileMs: compileOut.compileMs,
-        failure: 'COMPILE',
-        message: compileOut.errorMessage ?? 'Compilation failed',
-      );
-    }
-
-    final vmReload = await session.reloadSources(compileOut.dillPath!);
-    if (!vmReload.ok) {
-      return ReloadOutcome(
-        ok: false,
-        compileMs: compileOut.compileMs,
-        failure: 'LINKAGE',
-        message: vmReload.error,
-      );
-    }
-
-    return ReloadOutcome(ok: true, compileMs: compileOut.compileMs);
   }
 
   @override
@@ -481,85 +450,96 @@ class FlutterRenderBackend implements PreviewRenderBackend {
     );
   }
 
-  Future<({bool ok, int compileMs, String? message})> _ensureCompiledAndRunning(
-    String targetFilePath,
-  ) async {
-    final normalized = p.normalize(targetFilePath);
-    final fileAlreadyRegistered = _registeredByFile.containsKey(normalized);
-
-    if (!fileAlreadyRegistered) {
-      final discovered = _locator.locateInFile(normalized);
-      _registeredByFile[normalized] = discovered;
+  /// Makes the engine run the current sources, with the previews of [filePath]
+  /// registered. Does nothing when the engine already has them.
+  Future<_SyncResult> _ensureRegistered(String filePath) async {
+    final file = p.normalize(filePath);
+    final isNew = !_registeredByFile.containsKey(file);
+    if (isNew) {
+      _registeredByFile[file] = _locator.locateInFile(file);
+    } else if (_dirtyFiles.isEmpty && (_session?.isRunning ?? false)) {
+      return (ok: true, compileMs: 0, message: null);
     }
 
-    if (_compiler != null && _session != null && _session!.isRunning) {
-      if (fileAlreadyRegistered) {
-        return (ok: true, compileMs: 0, message: null);
-      }
-      // A newly opened file needs to be added to main_preview.dart and reloaded.
-      await _writeBootstrap();
-      final out = await _compiler!.recompile(
-        mainDartPath: _bootstrapFilePath,
-        invalidatedFiles: [_bootstrapFilePath, normalized],
-      );
-      if (!out.ok || out.dillPath == null) {
-        return (
-          ok: false,
-          compileMs: out.compileMs,
-          message: out.errorMessage ?? 'Compilation failed',
-        );
-      }
-      final reload = await _session!.reloadSources(out.dillPath!);
-      return (
-        ok: reload.ok,
-        compileMs: out.compileMs,
-        message: reload.error,
-      );
+    var synced = await _syncEngine();
+    if (!synced.ok && _registeredByFile.length > 1) {
+      // Another open file can be the broken one. It registers again when shown.
+      _registeredByFile.removeWhere((path, _) => path != file);
+      synced = await _syncEngine();
     }
+    if (!synced.ok && isNew) _registeredByFile.remove(file);
+    return synced;
+  }
 
+  Future<_SyncResult> _syncEngine() async {
     await _writeBootstrap();
-    _compiler ??= ResidentCompiler(
+    final compiler = _compiler ??= ResidentCompiler(
       toolchain: toolchain,
       outputDillPath: _outputDillPath,
       packageConfigPath: project.packageConfigPath,
     );
-    final compileOut = await _compiler!.compile(_bootstrapFilePath);
-    if (!compileOut.ok || compileOut.dillPath == null) {
-      return (
-        ok: false,
-        compileMs: compileOut.compileMs,
-        message: compileOut.errorMessage ?? 'Initial compile failed',
-      );
-    }
-
-    _session ??= HeadlessSession(
+    final session = _session ??= HeadlessSession(
       toolchain: toolchain,
       packageConfigPath: project.packageConfigPath,
       onLog: onEngineLog,
     );
+
+    if (session.isRunning) {
+      final out = await compiler.recompile(
+        mainDartPath: _bootstrapFilePath,
+        invalidatedFiles: [
+          for (final file in _dirtyFiles) ..._invalidatedUrisFor(file),
+        ],
+      );
+      if (!out.ok || out.dillPath == null) return _compileFailure(out);
+      final reload = await session
+          .reloadSources(out.dillPath!)
+          .timeout(
+            harnessTimeout,
+            onTimeout: () => (ok: false, error: 'Hot reload timed out'),
+          );
+      if (reload.ok) {
+        _dirtyFiles.clear();
+        return (ok: true, compileMs: out.compileMs, message: null);
+      }
+      // The VM cannot apply some valid changes, such as a removed const field.
+      onEngineLog?.call('Restarting the engine: ${reload.error}');
+    }
+
+    final out = await compiler.compile(_bootstrapFilePath);
+    if (!out.ok || out.dillPath == null) return _compileFailure(out);
     try {
-      await _session!.start(compileOut.dillPath!);
+      await session.start(out.dillPath!);
     } catch (e) {
-      await _session!.stop();
+      await session.stop();
       return (
         ok: false,
-        compileMs: compileOut.compileMs,
+        compileMs: out.compileMs,
         message: 'flutter_tester did not start: $e',
       );
     }
-    return (ok: true, compileMs: compileOut.compileMs, message: null);
+    _dirtyFiles.clear();
+    return (ok: true, compileMs: out.compileMs, message: null);
   }
 
+  _SyncResult _compileFailure(CompileOutput out) => (
+    ok: false,
+    compileMs: out.compileMs,
+    message: out.errorMessage ?? 'Compilation failed',
+  );
+
   Future<void> _writeBootstrap() async {
-    _lastAllPreviews = _registeredByFile.values.expand((e) => e).toList();
     final source = BootstrapGenerator.generate(
       projectRoot: project.rootPath,
-      previews: _lastAllPreviews,
+      previews: _registeredByFile.values.expand((e) => e).toList(),
       flutterRoot: toolchain.flutterRoot,
     );
+    if (source == _bootstrapSource) return;
     final file = File(_bootstrapFilePath);
     await file.parent.create(recursive: true);
     await file.writeAsString(source, flush: true);
+    _bootstrapSource = source;
+    _dirtyFiles.add(_bootstrapFilePath);
   }
 
   List<String> _invalidatedUrisFor(String filePath) {

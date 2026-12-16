@@ -61,10 +61,9 @@ class FakeRenderBackend implements PreviewRenderBackend {
   }
 
   @override
-  Future<ReloadOutcome> reloadFile({
-    required String filePath,
-    required List<PreviewDefinition> previews,
-  }) async {
+  Future<ReloadOutcome> reloadFiles(
+    Map<String, List<PreviewDefinition>> previewsByFile,
+  ) async {
     return const ReloadOutcome(ok: true, compileMs: 45);
   }
 

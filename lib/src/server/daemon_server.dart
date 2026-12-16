@@ -204,7 +204,7 @@ class DaemonServer {
           return true;
         case 'tab':
           final key = body['key'] as String?;
-          if (key != null) state.switchTab(key);
+          if (key != null) await state.switchTab(key);
           _sendJson(req, 200, const {'ok': true});
           return true;
         case 'close':
